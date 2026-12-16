@@ -1,0 +1,74 @@
+{
+  "faults": "\\b(?:401|403|429|5\\d\\d|timed?[_ -]?out|timeout|partial_page_truncated|forbidden|unauthorized|file_unreadable|access_denied|error|failed|truncated|rate_limit(?:ed)?)\\b|超时|拒绝访问",
+  "healthy_states": [
+    "published",
+    "success",
+    "complete",
+    "available",
+    "recovered",
+    "resolved",
+    "ok"
+  ],
+  "author_year": "\\b([A-Z][a-z]+) (?:et al\\. )?\\(?((?:19|20)\\d{2})",
+  "AUTHOR_YEAR_STOPWORDS": [
+    "In",
+    "On",
+    "From",
+    "By",
+    "Since",
+    "During",
+    "For",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December"
+  ],
+  "negation": "不证明|不能|不应|不得|无法|未曾|未能|并非|不代表|不构成|不保证|不主张|禁止|绝不|未|没有|不可|不含|不能据此|拒绝|不声称|不做|不作|不提供|不涉及|不支持|不宣称|不等于|不替代|不进行|仅限|不意味着|\\b(?:cannot|not|never|no|limited to|without|neither|nor|whether|unclear|unverified|remain|remains|potential|may|might|lacks?|unable to)\\b|无权|未曾|无从|不包括|不足以|不涵盖|不得据此|不进行|无法据此|\\b(?:can.t|mustn.t|won.t|isn.t|doesn.t|didn.t)\\b",
+  "overclaim": "实时(?:联网|全网|远程|数据库)|全网.{0,12}(?:覆盖|零遗漏|100\\s*%|检索)|(?:全球|全局|世界)(?:首创|最新|首次|唯一)|(?:穷尽|覆盖|精读|通读|遍历)(?:了)?(?:全库|全网|所有全文|全部全文)|(?:全库|全网)(?:全文)?(?:已)?(?:精读|穷尽|全覆盖)|(?:已|完成)联网|替代(?:了)?(?:正式纳排|系统综述)|live (?:remote|web|online)|global(?:ly)? (?:latest|novel|first)|world.s (?:first|latest)|first in the world|exhaustive (?:global|web)|read all full.?texts|(?:证实|证明)了?因果|proves? causation|(?:覆盖率|遗漏率)(?:已达|达到|为)?100%\\s*(?:且|并)?零遗漏|(?:全球|全网)(?:已)?(?:检全|穷尽)|(?:已经|已)检索(?:全部|所有)数据库|(?:worldwide|global) (?:first|novelty|coverage)|(?:latest|newest) (?:publication|paper) (?:worldwide|globally)|(?:100\\s*%\\s+(?:global|worldwide|remote|web)\\s+coverage|(?:100\\s*%\\s+coverage\\s+(?:across|of)\\s+)?all databases)",
+  "skip": [
+    "quote",
+    "evidence_quote",
+    "sources",
+    "original_topic",
+    "uncertainty",
+    "raw",
+    "records",
+    "advisory_issues",
+    "text_spec",
+    "title",
+    "year",
+    "version",
+    "human_review_items"
+  ],
+  "PRIVATE_RAW_KEYS": [
+    "file",
+    "file_paths",
+    "path",
+    "local_path",
+    "attachment",
+    "attachments",
+    "abs_path",
+    "local_uri"
+  ],
+  "severity": {
+    "advisory": [
+      "partial_glyph_loss",
+      "text_spec"
+    ],
+    "blocking": [
+      "unavailable_fulltext",
+      "file_unreadable"
+    ]
+  },
+  "whitelist": "(?im)^\\s*\\d+\\.\\s+|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|\\d{4}年|10\\.\\d{4,9}/[^\\s，。;]+|(?:arxiv|PMID|OpenAlex|HTTP|UTF|GB|version)[: -]*[\\w./-]+|\\d+(?:\\.\\d+)?\\s*[%％]|(?:p|HR)\\s*[<=>]+\\s*[\\d.]+",
+  "bare_year": "(?:19|20)\\d\\d",
+  "LOCAL_SUBJECT": "(?<![a-zA-Z0-9_])(?:iter_?\\d+|REF\\d+|CW\\d+|Q\\d+|[TF]\\d+|每组|各组|分组|Stage\\s+\\w+|group\\s+\\w+|表\\s*\\d+)"
+}

@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "research_question": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reference_set_source_policy": {
+      "type": "object",
+      "properties": {
+        "expected_source_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reference_asset_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "forbid_hits_as_denominator": {
+          "const": true,
+          "type": "boolean"
+        },
+        "exclude_retracted": {
+          "const": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "expected_source_type",
+        "reference_asset_ids",
+        "forbid_hits_as_denominator",
+        "exclude_retracted"
+      ]
+    },
+    "queries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "query_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "iteration_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "is_supplementary_to": {
+            "type": [
+              "null",
+              "string",
+              "array"
+            ]
+          },
+          "boolean_expression": {
+            "type": "string",
+            "minLength": 1
+          },
+          "concept_groups": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "minItems": 1
+          },
+          "exclusion_terms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 0
+          },
+          "target_fields": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1
+          },
+          "date_window": {
+            "type": "object",
+            "properties": {
+              "start_date": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "end_date": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "start_date",
+              "end_date"
+            ]
+          },
+          "source_dbs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1
+          },
+          "rationale": {
+            "type": "string",
+            "minLength": 1
+          },
+          "anchor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "query_id",
+          "iteration_id",
+          "is_supplementary_to",
+          "boolean_expression",
+          "concept_groups",
+          "exclusion_terms",
+          "target_fields",
+          "date_window",
+          "source_dbs",
+          "rationale",
+          "anchor",
+          "quote"
+        ]
+      },
+      "minItems": 1
+    },
+    "iteration_policy": {
+      "type": "object"
+    },
+    "matching_policy": {
+      "type": "object"
+    },
+    "non_overreach_locks": {
+      "type": "object",
+      "properties": {
+        "forbid_hits_as_denominator": {
+          "const": true,
+          "type": "boolean"
+        },
+        "forbid_silent_miss_drop": {
+          "const": true,
+          "type": "boolean"
+        },
+        "forbid_vague_attribution": {
+          "const": true,
+          "type": "boolean"
+        },
+        "forbid_spinning_false_gain": {
+          "const": true,
+          "type": "boolean"
+        },
+        "no_live_remote_coverage": {
+          "const": true,
+          "type": "boolean"
+        },
+        "no_global_novelty_claim": {
+          "const": true,
+          "type": "boolean"
+        },
+        "no_fabricated_fulltext_or_status": {
+          "const": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "forbid_hits_as_denominator",
+        "forbid_silent_miss_drop",
+        "forbid_vague_attribution",
+        "forbid_spinning_false_gain",
+        "no_live_remote_coverage",
+        "no_global_novelty_claim",
+        "no_fabricated_fulltext_or_status"
+      ]
+    }
+  },
+  "required": [
+    "research_question",
+    "reference_set_source_policy",
+    "queries",
+    "iteration_policy",
+    "matching_policy",
+    "non_overreach_locks"
+  ]
+}

@@ -1,0 +1,206 @@
+{
+  "coverage_audit_plan": {
+    "research_question": "CRISPR-Cas9 off-target literature coverage in hPSCs and hiPSCs (synthetic)",
+    "queries": [
+      {
+        "query_id": "Q0",
+        "iteration_id": "iter_0",
+        "is_supplementary_to": null,
+        "boolean_expression": "(\"CRISPR-Cas9\") AND (\"off-target\")",
+        "concept_groups": [
+          [
+            "CRISPR-Cas9"
+          ],
+          [
+            "off-target"
+          ]
+        ],
+        "exclusion_terms": [],
+        "target_fields": [
+          "title"
+        ],
+        "date_window": {
+          "start_date": "2020-01-01",
+          "end_date": "2025-12-31"
+        },
+        "source_dbs": [
+          "crossref",
+          "europepmc"
+        ],
+        "rationale": "original protocol",
+        "anchor": "[S007:Title:p1:l1-l1]",
+        "quote": "iter_0 Q0 (\"CRISPR-Cas9\") AND (\"off-target\")"
+      },
+      {
+        "query_id": "Q1_spin",
+        "iteration_id": "iter_1",
+        "is_supplementary_to": "Q0",
+        "boolean_expression": "(\"CRISPR-Cas9\" OR \"CRISPR/Cas9\" OR \"CRISPR-Cas 9\") AND (\"off-target\")",
+        "concept_groups": [
+          [
+            "CRISPR-Cas9",
+            "CRISPR/Cas9",
+            "CRISPR-Cas 9"
+          ],
+          [
+            "off-target"
+          ]
+        ],
+        "exclusion_terms": [],
+        "target_fields": [
+          "title"
+        ],
+        "date_window": {
+          "start_date": "2020-01-01",
+          "end_date": "2025-12-31"
+        },
+        "source_dbs": [
+          "crossref",
+          "europepmc"
+        ],
+        "rationale": "synonym check",
+        "anchor": "[S007:Title:p1:l2-l2]",
+        "quote": "iter_1 Q1_spin (\"CRISPR-Cas9\" OR \"CRISPR/Cas9\" OR \"CRISPR-Cas 9\") AND (\"off-target\")"
+      },
+      {
+        "query_id": "Q2_rescue",
+        "iteration_id": "iter_2",
+        "is_supplementary_to": "Q0",
+        "boolean_expression": "(\"CRISPR-Cas9\" OR \"Cas9 nuclease\") AND (\"off-target\" OR \"unintended cleavage\")",
+        "concept_groups": [
+          [
+            "CRISPR-Cas9",
+            "Cas9 nuclease"
+          ],
+          [
+            "off-target",
+            "unintended cleavage"
+          ]
+        ],
+        "exclusion_terms": [],
+        "target_fields": [
+          "title_abstract"
+        ],
+        "date_window": {
+          "start_date": "2018-01-01",
+          "end_date": "2025-12-31"
+        },
+        "source_dbs": [
+          "crossref",
+          "europepmc",
+          "publisher_api",
+          "scopus_bib"
+        ],
+        "rationale": "expand field, window and sources",
+        "anchor": "[S007:Title:p1:l3-l3]",
+        "quote": "iter_2 Q2_rescue (\"CRISPR-Cas9\" OR \"Cas9 nuclease\") AND (\"off-target\" OR \"unintended cleavage\")"
+      }
+    ],
+    "reference_set_source_policy": {
+      "expected_source_type": "expert_list",
+      "reference_asset_ids": [],
+      "forbid_hits_as_denominator": true,
+      "exclude_retracted": true
+    },
+    "matching_policy": {
+      "jaccard": 0.9,
+      "year_gap": 2
+    },
+    "iteration_policy": {
+      "max_iterations": 3
+    },
+    "non_overreach_locks": {
+      "forbid_hits_as_denominator": true,
+      "forbid_silent_miss_drop": true,
+      "forbid_vague_attribution": true,
+      "forbid_spinning_false_gain": true,
+      "no_live_remote_coverage": true,
+      "no_global_novelty_claim": true,
+      "no_fabricated_fulltext_or_status": true
+    }
+  },
+  "coverage_audit_payload": {
+    "workflow_responses": [
+      {
+        "text": "标题基线须对照摘要。",
+        "evidence_anchor": "[S007:Title:p1:l1-l1]",
+        "evidence_quote": "iter_0 Q0 (\"CRISPR-Cas9\") AND (\"off-target\")",
+        "item_id": "query"
+      },
+      {
+        "text": "以独立清单逐项对齐。",
+        "evidence_anchor": "[S007:Title:p1:l2-l2]",
+        "evidence_quote": "iter_1 Q1_spin (\"CRISPR-Cas9\" OR \"CRISPR/Cas9\" OR \"CRISPR-Cas 9\") AND (\"off-target\")",
+        "item_id": "reference"
+      },
+      {
+        "text": "扩展来源后按并集核算。",
+        "evidence_anchor": "[S007:Title:p1:l3-l3]",
+        "evidence_quote": "iter_2 Q2_rescue (\"CRISPR-Cas9\" OR \"Cas9 nuclease\") AND (\"off-target\" OR \"unintended cleavage\")",
+        "item_id": "iteration"
+      },
+      {
+        "text": "保留全文权限与标识冲突待核项。",
+        "evidence_anchor": "[S007:Title:p1:l1-l1]",
+        "evidence_quote": "iter_0 Q0 (\"CRISPR-Cas9\") AND (\"off-target\")",
+        "item_id": "quality"
+      }
+    ],
+    "claims": [
+      {
+        "text": "按独立清单冻结版本，核对重复与撤稿。",
+        "evidence_anchor": "[S007:Title:p1:l1-l1]",
+        "evidence_quote": "iter_0 Q0 (\"CRISPR-Cas9\") AND (\"off-target\")",
+        "category": "reference_set_independence_and_freeze",
+        "claim_id": "C1"
+      },
+      {
+        "text": "命中按标识与书目信息对齐。",
+        "evidence_anchor": "[S007:Title:p1:l1-l1]",
+        "evidence_quote": "iter_0 Q0 (\"CRISPR-Cas9\") AND (\"off-target\")",
+        "category": "coverage_measurement_and_matching",
+        "claim_id": "C2"
+      },
+      {
+        "text": "逐条对照字段、查询与日期。",
+        "evidence_anchor": "[S007:Title:p1:l2-l2]",
+        "evidence_quote": "iter_1 Q1_spin (\"CRISPR-Cas9\" OR \"CRISPR/Cas9\" OR \"CRISPR-Cas 9\") AND (\"off-target\")",
+        "category": "miss_attribution_and_evidence",
+        "claim_id": "C3"
+      },
+      {
+        "text": "同义词轮需核实是否有净增。",
+        "evidence_anchor": "[S007:Title:p1:l2-l2]",
+        "evidence_quote": "iter_1 Q1_spin (\"CRISPR-Cas9\" OR \"CRISPR/Cas9\" OR \"CRISPR-Cas 9\") AND (\"off-target\")",
+        "category": "supplementary_iteration_and_spinning",
+        "claim_id": "C4"
+      },
+      {
+        "text": "扩窗后仍需核查残余及来源状态。",
+        "evidence_anchor": "[S007:Title:p1:l3-l3]",
+        "evidence_quote": "iter_2 Q2_rescue (\"CRISPR-Cas9\" OR \"Cas9 nuclease\") AND (\"off-target\" OR \"unintended cleavage\")",
+        "category": "residual_omissions_and_review",
+        "claim_id": "C5"
+      },
+      {
+        "text": "对账仅限本地快照。",
+        "evidence_anchor": "[S007:Title:p1:l3-l3]",
+        "evidence_quote": "iter_2 Q2_rescue (\"CRISPR-Cas9\" OR \"Cas9 nuclease\") AND (\"off-target\" OR \"unintended cleavage\")",
+        "category": "conservation_and_boundaries",
+        "claim_id": "C6"
+      }
+    ],
+    "uncertainty": [
+      "局限于本地合成响应，未判定远程收录。"
+    ],
+    "contract_values": {
+      "limits": [
+        "local only"
+      ]
+    }
+  },
+  "review_overlay": {
+    "reviews": []
+  },
+  "draft": "本地检索核查。逐轮比对，保留所有残余。"
+}

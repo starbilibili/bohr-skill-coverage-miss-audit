@@ -1,0 +1,14 @@
+{
+  "_example_notice": "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY",
+  "status": "partial",
+  "eligible_reference_count": 7,
+  "added": [
+    2,
+    0,
+    3
+  ],
+  "residual": [
+    "REF006",
+    "REF009"
+  ]
+}

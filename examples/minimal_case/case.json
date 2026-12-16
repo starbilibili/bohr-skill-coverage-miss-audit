@@ -1,0 +1,173 @@
+{
+  "case_id": "synthetic-coverage",
+  "research_question": "CRISPR-Cas9 off-target literature coverage in hPSCs and hiPSCs (synthetic)",
+  "resources": [
+    {
+      "title": "not a record"
+    }
+  ],
+  "workflow_items": [
+    {
+      "id": "query",
+      "question": "Audit query"
+    },
+    {
+      "id": "reference",
+      "question": "Audit reference"
+    },
+    {
+      "id": "iteration",
+      "question": "Audit iteration"
+    },
+    {
+      "id": "quality",
+      "question": "Audit quality"
+    }
+  ],
+  "output_contract": {
+    "result_json": "result.json",
+    "$defs": {
+      "row": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "canonical_ref_id": {},
+          "title": {},
+          "raw_ref_ids": {},
+          "doi": {},
+          "pmid": {},
+          "arxiv_id": {},
+          "availability_status": {},
+          "excluded_from_active_denominator": {},
+          "baseline_hit_status": {},
+          "final_hit_status": {},
+          "final_match_tier": {},
+          "matches": {},
+          "evidence_anchor": {},
+          "evidence_quote": {}
+        }
+      }
+    },
+    "result_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "case_id": {},
+        "status": {
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "conservation_summary": {
+          "type": "object"
+        },
+        "reference_set_summary": {
+          "type": "object"
+        },
+        "reference_coverage_matrix": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/row"
+          }
+        },
+        "missed_records": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "iteration_evaluations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "residual_missed_records": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "source_fault_disclosures": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "human_review_items": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "workflow_responses": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "minItems": 0
+        },
+        "uncertainty": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/source"
+          },
+          "minItems": 0
+        },
+        "change_records": {
+          "$ref": "#/properties/uncertainty"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": null
+        },
+        "limits": {
+          "$ref": "#/properties/uncertainty"
+        }
+      },
+      "required": [
+        "case_id",
+        "status",
+        "conservation_summary",
+        "reference_set_summary",
+        "reference_coverage_matrix",
+        "missed_records",
+        "iteration_evaluations",
+        "residual_missed_records",
+        "source_fault_disclosures",
+        "human_review_items",
+        "workflow_responses",
+        "claims",
+        "uncertainty",
+        "sources",
+        "change_records"
+      ],
+      "$defs": {
+        "source": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,116 @@
+{
+  "reference_set": [
+    {
+      "id": "RR01",
+      "title": "CRISPR-Cas9 off-target in hPSCs Atlas",
+      "year": 2021,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "doi": "10.1038/s41587-021-00912-1",
+      "availability_status": "fulltext"
+    },
+    {
+      "id": "RR02",
+      "title": "Cas9 nuclease unintended cleavage in hiPSCs",
+      "year": 2022,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "pmid": "34567890",
+      "abstract": "CRISPR-Cas9 off-target in hiPSCs"
+    },
+    {
+      "id": "RR03",
+      "title": "CRISPR-Cas9 off-target in hPSCs Survey",
+      "year": 2023,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "pmid": "37112233"
+    },
+    {
+      "id": "RR04",
+      "title": "CRISPR-Cas9 off-target in hPSCs Earlier evidence",
+      "year": 2019,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "doi": "10.1126/science.abm1234",
+      "published_date": "2019-11-18"
+    },
+    {
+      "id": "RR05",
+      "title": "CRISPR-Cas9 off-target in hPSCs Preprint",
+      "year": 2023,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "arxiv_id": "2308.04455v2",
+      "availability_status": "unavailable_fulltext"
+    },
+    {
+      "id": "RR06",
+      "title": "CRISPR-Cas9 off-target in hPSCs Access restricted",
+      "year": 2024,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "doi": "10.1002/stem.3999"
+    },
+    {
+      "id": "RR07",
+      "title": "CRISPR-Cas9 off-target in hPSCs Atlas",
+      "year": 2021,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "doi": "10.1038/s41587-021-00912-1"
+    },
+    {
+      "id": "RR08",
+      "title": "CRISPR-Cas9 off-target in hPSCs Withdrawal",
+      "year": 2020,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "doi": "10.1038/s41598-020-99999-z",
+      "isRetracted": true
+    },
+    {
+      "id": "RR09",
+      "title": "CRISPR-Cas9 off-target in hPSCs Uncertain identifier",
+      "year": 2022,
+      "authors": [
+        "Chen, A"
+      ],
+      "inclusion_reason": "Synthetic independent review index",
+      "isWithdrawn": false,
+      "doi": "10.1089/crispr.2022.0088"
+    }
+  ],
+  "retained_reference_graph": {
+    "edges": [
+      {
+        "source": "RR03",
+        "target": "RR01"
+      }
+    ]
+  }
+}

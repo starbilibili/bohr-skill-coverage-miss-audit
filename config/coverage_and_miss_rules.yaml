@@ -1,0 +1,82 @@
+{
+  "matching": {
+    "keys": [
+      "doi_norm",
+      "pmid_norm",
+      "pmcid_norm",
+      "arxiv_base_id",
+      "openalex_id_norm"
+    ],
+    "doi": "10\\.\\d{4,9}/[^\\s<>]+",
+    "arxiv": "(?:\\d{4}\\.\\d{4,5}|[a-z.-]+/\\d{7})(?:v\\d+)?",
+    "jaccard": 0.9,
+    "year_gap": 2,
+    "tiers": [
+      "L1_EXACT_ID",
+      "L2_FUZZY_BIBLIO",
+      "L3_MANUAL_ADJUDICATED"
+    ]
+  },
+  "reference_policy": {
+    "require_independent_source": true,
+    "exclude_retracted_from_active_denominator": true,
+    "unavailable_fulltext_keeps_metadata_denominator": true,
+    "force_partial_on_unavailable_fulltext": true
+  },
+  "miss_categories": [
+    "TERM_SYNONYM_GAP",
+    "FIELD_RESTRICTION_TOO_NARROW",
+    "DATE_WINDOW_TRUNCATION",
+    "SOURCE_DB_NOT_INDEXED",
+    "IDENTIFIER_OR_METADATA_ANOMALY",
+    "QUERY_BOOLEAN_EXCLUDED",
+    "SOURCE_FAULT_OR_TIMEOUT_TRUNCATED",
+    "UNRESOLVED_RESIDUAL"
+  ],
+  "iteration_rules": {
+    "zero_gain_verdict": "no_marginal_gain",
+    "effective_gain_verdict": "effective_gain",
+    "baseline_verdict": "baseline_initial",
+    "stopping_decisions": [
+      "STOP_FULL_COVERAGE_REACHED",
+      "STOP_ZERO_MARGINAL_GAIN",
+      "STOP_RESIDUAL_BOUNDARY_EXPLAINED",
+      "STOP_BUDGET_EXHAUSTED",
+      "CONTINUE_TARGETED_RESCUE"
+    ]
+  },
+  "source_priority_order": [
+    "crossref",
+    "europepmc",
+    "pubmed",
+    "openalex",
+    "publisher_xml",
+    "publisher_html",
+    "scopus_bib",
+    "ris",
+    "local_doc",
+    "case_fallback"
+  ],
+  "field_aliases": {
+    "published_date": [
+      "published-print",
+      "published-online",
+      "issued",
+      "firstPublicationDate",
+      "pubYear"
+    ],
+    "indexed_date": [
+      "indexed",
+      "firstIndexDate",
+      "date-added"
+    ]
+  },
+  "claims": [
+    "reference_set_independence_and_freeze",
+    "coverage_measurement_and_matching",
+    "miss_attribution_and_evidence",
+    "supplementary_iteration_and_spinning",
+    "residual_omissions_and_review",
+    "conservation_and_boundaries"
+  ]
+}

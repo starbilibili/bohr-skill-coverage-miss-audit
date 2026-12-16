@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "reference_coverage_matrix": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "missed_records": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "iteration_evaluations": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "residual_missed_records": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "source_fault_disclosures": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "human_review_items": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "workflow_responses": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "minItems": 0
+    },
+    "uncertainty": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1
+    },
+    "contract_values": {
+      "type": "object"
+    },
+    "status": {
+      "enum": [
+        "partial",
+        "complete"
+      ]
+    }
+  },
+  "required": [
+    "reference_coverage_matrix",
+    "missed_records",
+    "iteration_evaluations",
+    "residual_missed_records",
+    "source_fault_disclosures",
+    "human_review_items",
+    "workflow_responses",
+    "claims",
+    "uncertainty",
+    "contract_values"
+  ]
+}

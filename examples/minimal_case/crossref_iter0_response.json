@@ -1,0 +1,32 @@
+{
+  "status": "ok",
+  "message": {
+    "items": [
+      {
+        "title": [
+          "CRISPR-Cas9 off-target in hPSCs Atlas"
+        ],
+        "DOI": "10.1038/s41587-021-00912-1",
+        "issued": {
+          "date-parts": [
+            [
+              2021
+            ]
+          ]
+        },
+        "author": [
+          {
+            "family": "Chen",
+            "given": "A"
+          }
+        ]
+      },
+      {
+        "title": [
+          "Background only"
+        ],
+        "DOI": "10.1000/noise"
+      }
+    ]
+  }
+}
