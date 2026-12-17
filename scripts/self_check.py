@@ -20,7 +20,7 @@ def package(ROOT):
     for p in files:
         require(
             p.name in ("LICENSE", "GITHUB_URL.txt")
-            or p.suffix in ".json .yaml .py .md .csv .bib .jsonl".split(),
+            or p.suffix in ".json .yaml .py .md .csv .bib".split(),
             "extension",
         )
         b = p.read_bytes()
