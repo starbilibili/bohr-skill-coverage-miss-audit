@@ -1,0 +1,14 @@
+{
+  "status": "success",
+  "resultList": {
+    "result": [
+      {
+        "title": "CRISPR-Cas9 off-target in hPSCs Survey",
+        "pmid": "37112233",
+        "pubYear": "2023",
+        "authorString": "Chen A",
+        "abstractText": "In 2023 non-significant difference (p = 0.14)"
+      }
+    ]
+  }
+}
