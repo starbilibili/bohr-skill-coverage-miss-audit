@@ -1,11 +1,10 @@
 """Shared file boundaries, evidence matching and portable readers."""
 
-import sqlite3, html
 from decimal import Decimal, getcontext
-import argparse, base64, csv, datetime, hashlib, io, json, math, os, re, shlex
-import shutil, stat, subprocess, sys, tempfile, unicodedata, zipfile, zlib
-import xml.etree.ElementTree as ET
+import datetime, hashlib, io, json, math, os, re
+import stat, sys, unicodedata, zlib
 from collections import defaultdict, Counter
+from functools import lru_cache
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -43,29 +42,107 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+BRIEF_MAX_CHARS = 1200
+BRIEF_MAX_TOKENS = 400
+HARD_MAX_CHARS = 2400
+
+# Standalone stages use only the individual validators. Import those same
+# sources as a private namespace package to avoid starting the CLI framework
+# through harness_core/__init__.py. Library callers share the public package.
+_core_package = "harness_core"
+if Path(sys.argv[0]).stem in {
+    "coverage_corpus_inventory", "reference_set_builder", "query_and_iteration_auditor",
+    "coverage_and_miss_analyzer", "coverage_reconciler", "contract_compiler", "consistency_auditor",
+}:
+    _core_package = "_coverage_validators"
+    _package = type(sys)(_core_package)
+    _package.__path__ = [str(ROOT / "scripts/harness_core")]
+    sys.modules[_core_package] = _package
+
+_pending_roots = set()
+
+
+def set_batch_roots(*roots):
+    _pending_roots.update(r if r in _batch_roots else Path(r).resolve() for r in roots if r is not None)
+    if _core_package == "harness_core":
+        from harness_core import bounded_io
+    bounded = sys.modules.get(_core_package + ".bounded_io")
+    if bounded:
+        bounded.set_batch_roots(*_pending_roots)
+        _pending_roots.clear()
+
+
+def _core(module):
+    mod = __import__(_core_package + "." + module, fromlist=[module])
+    if _pending_roots:
+        set_batch_roots()
+    return mod
+
+
+class _LazyModule:
+    def __init__(self, name, loader=__import__):
+        self.name, self.loader = name, loader
+
+    def __getattr__(self, attr):
+        module = self.loader(self.name)
+        return getattr(module, attr)
+
+
+_cs = _LazyModule("common_schema", _core)
+for _name in ("argparse", "base64", "csv", "shutil", "tempfile", "subprocess", "shlex"):
+    globals()[_name] = _LazyModule(_name)
+
+
+def _defer(module, name):
+    def call(*args, **kwargs):
+        return getattr(_core(module), name)(*args, **kwargs)
+    return call
+
+
+for _name in ("compile_final_reply_brief", "md_bullets", "md_table", "paginate_items",
+              "read_records", "truncate_text_bounded", "write_json", "write_json_records"):
+    globals()[_name] = _defer("bounded_io", _name)
+for _name in ("bootstrap_outputs", "emit_skeletons", "has_placeholder_guard", "scaffold_draft"):
+    globals()[_name] = _defer("bootstrap_skeleton", _name)
+
+
+def __getattr__(name):
+    if name in ("ErrorAccumulator", "AccumulatedValidationError"):
+        return getattr(_core("error_accumulator"), name)
+    if name in ("sqlite3", "zipfile", "html", "xml"):
+        return __import__(name)
+    raise AttributeError(name)
+
+
 # Each CLI process handles one batch. Keep the resolved roots for subsequent
 # reads and writes, including paths reconstructed from the inventory.
 _batch_roots = set()
+_root_names = set()
 
 
 def absolute(p):
-    raw = Path(p).absolute()
-    require(not raw.is_symlink(), "symlink boundary " + str(raw))
+    raw = p if isinstance(p, Path) and p.is_absolute() else Path(p).absolute()
     require(".." not in raw.parts, "unsafe parent")
-    if _batch_roots:
-        for parent in raw.parents:
-            if parent in _batch_roots:
-                require(not parent.is_symlink(), "symlink boundary " + str(parent))
-                break
-            if parent.is_symlink():
-                # Resolve only the prefix preceding this link. An ancestor
-                # outside the batch (e.g. the system temp alias) is allowed.
-                base = parent.parent.resolve()
+    require(not raw.is_symlink(), "symlink boundary " + str(raw))
+    # A fully checked absolute path with no link needs no second realpath walk.
+    # Check ancestors above the registered root too, in case a parent changed.
+    inside = bool(_batch_roots)
+    parent = os.path.dirname(str(raw))
+    resolved = raw
+    while parent and parent != os.path.dirname(parent):
+        if os.path.islink(parent):
+            if inside:
+                base = Path(parent).parent.resolve()
                 require(
-                    not any(base.is_relative_to(root) for root in _batch_roots),
-                    "symlink boundary " + str(parent),
+                    Path(parent) not in _batch_roots
+                    and not any(base.is_relative_to(root) for root in _batch_roots),
+                    "symlink boundary " + parent,
                 )
-    return raw.resolve()
+            resolved = raw.resolve()
+        if inside and parent in _root_names:
+            inside = False
+        parent = os.path.dirname(parent)
+    return resolved
 
 
 def safe(rel):
@@ -86,6 +163,33 @@ def readable(p):
     return p
 
 
+class _PackageReader:
+    def __init__(self, path, device, inode):
+        self.stream = path.open("rb", buffering=0)
+        st = os.fstat(self.stream.fileno())
+        require((st.st_dev, st.st_ino) == (device, inode), "package file changed")
+
+    def __del__(self):
+        if hasattr(self, "stream"):
+            self.stream.close()
+
+
+# Reuse open descriptors on network filesystems, never the bytes. A
+# replacement gets a new identity, and in-place edits are read each time.
+_package_file = lru_cache(maxsize=12)(_PackageReader)
+
+
+def package_bytes(p):
+    path = readable(p)
+    st = path.stat()
+    if not hasattr(os, "pread") or not path.is_relative_to(ROOT):
+        return path.read_bytes()
+    stream = _package_file(path, st.st_dev, st.st_ino).stream
+    data = os.pread(stream.fileno(), st.st_size + 1, 0)
+    require(len(data) == st.st_size, "package file size changed")
+    return data
+
+
 def sha(p):
     h = hashlib.sha256()
     with readable(p).open("rb") as f:
@@ -95,11 +199,50 @@ def sha(p):
 
 
 def load(p):
-    return json.loads(readable(p).read_text("utf-8-sig"))
+    data = (package_bytes(p) if isinstance(p, Path) and p.is_relative_to(ROOT)
+            else readable(p).read_bytes())
+    return json.loads(data.decode("utf-8-sig"))
+
+
+def trace_path(w, write_mode=False):
+    jp = Path(w) / "tool_trace.json"
+    lp = Path(w) / "tool_trace.jsonl"
+    if write_mode or jp.is_file() or not lp.is_file():
+        return jp
+    return lp
+
+
+def chunks_path(w, write_mode=False):
+    jp = Path(w) / "corpus_chunks.json"
+    lp = Path(w) / "corpus_chunks.jsonl"
+    if write_mode or jp.is_file() or not lp.is_file():
+        return jp
+    return lp
 
 
 def lines(p):
-    return [json.loads(l) for l in readable(p).read_text().splitlines() if l]
+    path = Path(p)
+    if not path.exists() and path.suffix == ".json":
+        legacy = path.with_suffix(".jsonl")
+        if legacy.exists():
+            path = legacy
+    text = readable(path).read_text("utf-8-sig").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+            return parsed["records"]
+        return [parsed]
+    except ValueError:
+        return [json.loads(l) for l in text.splitlines() if l.strip()]
+
+
+def read_trace(w):
+    tp = trace_path(w, write_mode=False)
+    return lines(tp) if tp.exists() else []
 
 
 def chmod(p, m):
@@ -122,7 +265,8 @@ def mkdir(p):
 def atomic(p):
     p = absolute(p)
     require(not p.is_relative_to("/input"), "read-only input")
-    mkdir(p.parent)
+    if not p.parent.is_dir():
+        mkdir(p.parent)
     fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
     os.close(fd)
     try:
@@ -142,8 +286,29 @@ def write(p, v):
             t.write_text(v if isinstance(v, str) else dump(v) + "\n", "utf8")
 
 
+def write_canonical(p, value):
+    """Write the canonical JSON line and return the bytes used for trace digests."""
+    encoded = dump(value).encode()
+    write(p, encoded + b"\n")
+    return encoded
+
+
+def encoded_utf8_size(value):
+    """Return exact UTF-8 byte length written by write(path, value) (with trailing newline)."""
+    return len(dump(value).encode("utf-8")) + 1
+
+
+def encoded_row_sizes(rows):
+    """Return exact serialized UTF-8 byte length (+1 separator) per array element."""
+    return [len(dump(x).encode("utf-8")) + 1 for x in rows]
+
+
 def write_lines(p, rows):
-    write(p, "".join(dump(x) + "\n" for x in rows))
+    data = list(rows)
+    if Path(p).suffix == ".json":
+        write(p, data)
+    else:
+        write(p, "".join(dump(x) + "\n" for x in data))
 
 
 def replay_command(w, roots=None):
@@ -190,10 +355,11 @@ def inventory_hash(inv):
     return digest({k: v for k, v in inv.items() if k not in ("input", "work", "output")})
 
 
-def trace(w, tool, inputs, outputs, **extra):
-    p = w / "tool_trace.jsonl"
-    inv = load(w / "coverage_inventory.json")
-    history = lines(p) if p.exists() else []
+def trace(w, tool, inputs, outputs, *, roots=None, **extra):
+    rp = trace_path(w, write_mode=False)
+    wp = trace_path(w, write_mode=True)
+    inv = roots or load(w / "coverage_inventory.json")
+    history = lines(rp) if rp.exists() else []
     row = dict(
         tool=tool,
         sequence=len(history) + 1,
@@ -204,32 +370,99 @@ def trace(w, tool, inputs, outputs, **extra):
         replay_cmd=replay_command(w, inv),
         **extra,
     )
-    write_lines(p, history + [row])
+    write_lines(wp, history + [row])
 
 
-class BatchParser(argparse.ArgumentParser):
+def _resolve_options(opts):
+    _batch_roots.clear()
+    _root_names.clear()
+    for name in ("work", "input", "output"):
+        path = getattr(opts, name, None)
+        if path:
+            root = absolute(path)
+            _batch_roots.add(root)
+            _root_names.add(str(root))
+    set_batch_roots(*_batch_roots)
+    # Resolve the roots together, independent of argument order. During
+    # replay keep auxiliary paths intact until inventory() registers the
+    # input and output roots and readable() can check every component.
+    for name, value in vars(opts).items():
+        if isinstance(value, Path):
+            if hasattr(opts, "input") or name in (
+                "work",
+                "output",
+                "facets_out",
+            ):
+                setattr(opts, name, absolute(value))
+            else:
+                absolute(value)
+                setattr(opts, name, value.absolute())
+    return opts
+
+
+class BatchParser:
+    """Parse simple stage invocations directly. Preserve argparse for the full CLI."""
+    def __init__(self):
+        self.options = []
+        self.standard = None
+
+    def add_argument(self, *args, **kwargs):
+        if self.standard is not None:
+            return self.standard.add_argument(*args, **kwargs)
+        self.options.append((args, kwargs))
+
+    def _standard(self):
+        if self.standard is None:
+            self.standard = argparse.ArgumentParser()
+            for args, kwargs in self.options:
+                self.standard.add_argument(*args, **kwargs)
+        return self.standard
+
+    def __getattr__(self, attr):
+        return getattr(self._standard(), attr)
+
     def parse_args(self, *args, **kwargs):
-        opts = super().parse_args(*args, **kwargs)
-        _batch_roots.clear()
-        for name in ("work", "input", "output"):
-            path = getattr(opts, name, None)
-            if path:
-                _batch_roots.add(absolute(path))
-        # Resolve the roots together, independent of argument order. During
-        # replay keep auxiliary paths intact until inventory() registers the
-        # input and output roots and readable() can check every component.
-        for name, value in vars(opts).items():
-            if isinstance(value, Path):
-                if hasattr(opts, "input") or name in (
-                    "work",
-                    "output",
-                    "facets_out",
-                ):
-                    setattr(opts, name, absolute(value))
-                else:
-                    absolute(value)
-                    setattr(opts, name, value.absolute())
-        return opts
+        if not args and not kwargs and self.standard is None:
+            fast = self._named(sys.argv[1:])
+            if fast is not None:
+                return _resolve_options(fast)
+        return _resolve_options(self._standard().parse_args(*args, **kwargs))
+
+    def _named(self, argv):
+        from types import SimpleNamespace
+        flags = {}
+        values = {}
+        for names, spec in self.options:
+            if len(names) != 1 or not names[0].startswith("--"):
+                return None
+            name = names[0]
+            key = name[2:].replace("-", "_")
+            if spec == {"action": "store_true"}:
+                cast, default = None, False
+            elif spec == {"type": Path} or name == "--work":
+                cast, default = Path, None
+            elif set(spec) == {"default"}:
+                cast, default = str, spec["default"]
+            elif spec.get("action") == "extend":
+                values[key] = spec["default"]
+                continue
+            else:
+                return None
+            flags[name] = (key, cast)
+            values[key] = default
+        tokens = iter(argv)
+        for flag in tokens:
+            if flag not in flags:
+                return None
+            key, cast = flags[flag]
+            if cast:
+                arg = next(tokens, None)
+                if not arg or arg.startswith("-"):
+                    return None
+                values[key] = cast(arg)
+            else:
+                values[key] = True
+        return SimpleNamespace(**values) if values.get("work") else None
 
 
 def parser(*names):
@@ -264,58 +497,26 @@ def separate(*paths):
     require(len(set(paths)) == len(paths), "duplicate root")
 
 
-STUDY_SECTION = (
-    r"Introduction|Background|Methods?|Materials?\s+and\s+Methods|Patients?\s+and\s+Methods|"
-    r"Methods\s+and\s+Materials|Evaluation|Study\s+Design|Methodology|Experimental(?:\s+\w+)?|"
-    r"Results(?:\s+and\s+Discussion)?|Discussion|引言|背景|材料与方法|研究方法|方法|结果|讨论"
-)
-BODY_HEADING = re.compile(
-    r"[#\s\d.IVX-]*(?:Appendix|Supplementary|Supporting Information|Extended Data|Tables|Figures|"
-    rf"{STUDY_SECTION}|Conclusions?|附录|补充材料)"
-    r"(?:\s*(?:[A-Z]\d*|\d+|Materials?|Information|Methods|Tables|Figures))?"
-    r"(?:\s*[:：–—-].*)?",
-    re.I,
-)
-
-
-def leaves_references(title, line):
-    if len(title) > 80 or re.search(
-        r"[.。]$|https?://|doi|\b(?:19|20)\d{2}\b|10\.\d+/", title, re.I
-    ):
-        return False
-    parts = re.split(r"[:：–—-]", title.lstrip("- "), maxsplit=1)
-    if len(parts) == 1 or not parts[1].strip():
-        return True
-    head, subtitle = parts
-    if re.search(
-        r"\b(?:press|publisher\w*|springer|elsevier|wiley|proceedings|journal|vol|pp?|pages?|eds?|"
-        r"et al|review)\b|^\s*in\b|\d+\s*[-–—]\s*\d+|出版社|综述|第.+页",
-        subtitle,
-        re.I,
-    ):
-        return False
-    return bool(
-        re.match(r"^(?:#|\d|[IVX]+\.|\\(?:sub)*section)", line)
-        or re.search(
-            r"\b(?:Appendix|Supplementary|Supporting Information|Extended Data)\b|附录|补充材料",
-            head,
-            re.I,
-        )
-    )
+_JOINS = re.compile(r"(?<=\w)-[ \t]*\r?\n\s*(?=\w)")
+_PUNCT = str.maketrans("–—−‐‑“”’‘", '-----""' + "''")
+_EMPTY_QUOTE = re.compile(r"[.\s…]")
+_GAP = re.compile(r"\.{3,}|…")
+_LEFT_DIGIT = re.compile(r"\d\.?$")
+_RIGHT_DIGIT = re.compile(r"\.?\d")
 
 
 def normalize(s, join=False):
     s = (
         unicodedata.normalize("NFKC", s)
-        .translate(str.maketrans("–—−‐‑“”’‘", '-----""' + "''"))
+        .translate(_PUNCT)
         .replace("\xad", "")
     )
-    s = re.sub(r"(?<=\w)-[ \t]*\r?\n\s*(?=\w)", "\ue000", s)
+    s = _JOINS.sub("\ue000", s)
     return " ".join(s.replace("\ue000", "" if join else "-").split()).casefold()
 
 
 def quote_in_text(quote, text):
-    if not as_str(quote) or not isinstance(text, str) or not re.sub(r"[.\s…]", "", quote):
+    if not as_str(quote) or not isinstance(text, str) or not _EMPTY_QUOTE.sub("", quote):
         return False
     if "\f" in text:
         if text.count("\f") != 1 or re.search(
@@ -329,19 +530,24 @@ def quote_in_text(quote, text):
             return False
         text = left.rstrip() + "\n" + right.lstrip()
     for join in (True, False):
-        bits = [b.strip() for b in re.split(r"\.{3,}|…", normalize(quote, join)) if b.strip()]
+        bits = [b.strip() for b in _GAP.split(normalize(quote, join)) if b.strip()]
         pos = 0
         body = normalize(text, join)
         for b in bits:
-            pattern = (
-                (r"(?<!\d)(?<!\d\.)" if b[0].isdigit() else "")
-                + re.escape(b)
-                + (r"(?!\d|\.\d)" if b[-1].isdigit() else "")
-            )
-            found = re.compile(pattern).search(body, pos)
-            if not found:
+            # Literal search avoids compiling a distinct regex for each quoted title.
+            while True:
+                start = body.find(b, pos)
+                if start < 0:
+                    break
+                end = start + len(b)
+                left_ok = not b[0].isdigit() or not _LEFT_DIGIT.search(body[max(0, start-2):start])
+                right_ok = not b[-1].isdigit() or not _RIGHT_DIGIT.match(body[end:end+2])
+                if left_ok and right_ok:
+                    pos = end
+                    break
+                pos = start + 1
+            if start < 0:
                 break
-            pos = found.end()
         else:
             if bits:
                 return True
@@ -427,583 +633,6 @@ def decrypt_stream(key, num, gen, raw, size):
     return rc4(md5(seed)[: min(16, len(key) + 5)], raw[:size])
 
 
-def pdfstr(b):
-    if not isinstance(b, bytes):
-        return str(b or "")
-    if b.startswith((b"\xfe\xff", b"\xff\xfe")):
-        return b.decode("utf-16", "replace")
-    try:
-        return b.decode()
-    except UnicodeError:
-        return b.decode("cp1252", "replace")
-
-
-LEX = re.compile(rb"%[^\r\n]*|<<|>>|<[a-fA-F0-9\s]*>|\[|\]|\(|/?[^\s<>\[\]()%/]+")
-REF = re.compile(rb"(\d+)\s+\d+\s+R\b")
-
-
-def pdf_tokens(data):
-    i = 0
-    while True:
-        m = LEX.search(data, i)
-        if not m:
-            return
-        t, i = m[0], m.end()
-        if t.startswith(b"%"):
-            continue
-        if t == b"(":
-            depth, buf = 1, bytearray()
-            while i < len(data) and depth:
-                c = data[i : i + 1]
-                i += 1
-                if c == b"\\":
-                    octal = re.match(rb"[0-7]{1,3}", data[i : i + 3])
-                    if octal:
-                        buf.append(int(octal[0], 8) % 256)
-                        i += len(octal[0])
-                        continue
-                    c = data[i : i + 1]
-                    i += 1
-                    if c in (b"\r", b"\n"):
-                        i += int(c == b"\r" and data[i : i + 1] == b"\n")
-                        continue
-                    c = {
-                        b"n": b"\n",
-                        b"r": b"\r",
-                        b"t": b"\t",
-                        b"b": b"\b",
-                        b"f": b"\f",
-                    }.get(c, c)
-                else:
-                    depth += (c == b"(") - (c == b")")
-                if depth:
-                    buf.extend(c)
-            yield bytes(buf)
-        elif t.startswith(b"<") and t != b"<<":
-            h = b"".join(t[1:-1].split())
-            yield bytes.fromhex((h + b"0" * (len(h) % 2)).decode())
-        elif re.fullmatch(rb"[+-]?(?:\d+\.?\d*|\.\d+)", t):
-            ref = REF.match(data, m.start())
-            if ref:
-                yield (int(t),)
-                i = ref.end()
-            else:
-                yield float(t) if b"." in t else int(t)
-        else:
-            yield t.decode("latin1")
-
-
-def values(stream):
-    for t in stream:
-        if t in ("]", ">>"):
-            return
-        if t in ("[", "<<"):
-            a = list(values(stream))
-            yield a if t == "[" else dict(zip(a[::2], a[1::2]))
-        else:
-            yield t
-
-
-def pdf_lines(stream, maps):
-    x = y = ox = oy = leading = 0
-    sx = sy = 1
-    size, font, stack, spans = 12, "", [], []
-    ctm = (1, 0, 0, 1, 0, 0)
-    saved = []
-
-    def point(x, y):
-        a, b, c, d, e, f = ctm
-        return a * x + c * y + e, b * x + d * y + f
-
-    for op in values(pdf_tokens(stream)):
-        if not isinstance(op, str) or op.startswith("/"):
-            stack.append(op)
-            continue
-        args, stack = stack, []
-        if op == "q":
-            saved.append(ctm)
-        elif op == "Q" and saved:
-            ctm = saved.pop()
-        elif op == "cm" and len(args) >= 6:
-            a, b, c, d, e, f = args[-6:]
-            A, B, C, D, _, _ = ctm
-            ctm = (
-                a * A + b * C,
-                a * B + b * D,
-                c * A + d * C,
-                c * B + d * D,
-                *point(e, f),
-            )
-        elif op == "BT":
-            x = y = ox = oy = 0
-            sx = sy = 1
-        elif op == "Tf":
-            font, size = args[-2:]
-        elif op == "Tm":
-            sx, sy = args[-6], args[-3]
-            x, y = ox, oy = args[-2:]
-        elif op in ("Td", "TD"):
-            if op == "TD":
-                leading = -args[-1]
-            x = ox = ox + sx * args[-2]
-            y = oy = oy + sy * args[-1]
-        elif op == "TL":
-            leading = args[-1]
-        elif op in ("T*", "'", '"', "Tj", "TJ"):
-            if op in ("T*", "'", '"'):
-                x = ox
-                y = oy = oy - sy * leading
-            if op == "T*":
-                continue
-            cmap = maps.get(font, {})
-
-            def decode(raw):
-                if not cmap:
-                    return pdfstr(raw)
-                n = len(next(iter(cmap)))
-                return "".join(cmap.get(raw[i : i + n], "�") for i in range(0, len(raw), n))
-
-            s = "".join(
-                decode(v) if isinstance(v, bytes) else (" " if v < -120 else "")
-                for v in (args[-1] if op == "TJ" else [args[-1]])
-            )
-            width = sx * size * sum(1 if ord(c) > 255 else 0.5 for c in s)
-            X, Y = point(x, y)
-            if s.strip():
-                spans.append((X, Y, s, abs(point(x + width, y)[0] - X), abs(sy * size * ctm[3])))
-            x += width
-    return spans
-
-
-def ordered(spans, width):
-    rows = sorted(spans, key=lambda s: (-round(s[1], 1), s[0]))
-    # Fax OCR often emits one positioned word per Tj. Its nominal font
-    # widths can extend past the gutter even when the words do not.
-    if (
-        len(rows) > 100
-        and sum(len(s[2].split()) == 1 for s in rows) > 0.9 * len(rows)
-        and sum(0.5 * width <= s[0] <= 0.52 * width for s in rows) > 12
-        and sum(s[0] < 0.25 * width for s in rows) > 12
-    ):
-        lines = []
-        for right_column in (False, True):
-            line = []
-            for span in sorted(rows, key=lambda x: -x[1]):
-                if (span[0] >= width * 0.50) != right_column:
-                    continue
-                if line and line[0][1] - span[1] > 2:
-                    lines.append(line)
-                    line = []
-                line.append(span)
-            if line:
-                lines.append(line)
-        return [
-            (
-                line[0][0],
-                line[0][1],
-                " ".join(s[2].strip() for s in sorted(line, key=lambda x: x[0])),
-                0,
-                line[0][4],
-            )
-            for line in lines
-        ], True
-    left = [s for s in rows if s[0] < width * 0.45 and s[0] + s[3] <= width * 0.54]
-    right = [s for s in rows if s[0] >= width * 0.48]
-    if min(len(left), len(right)) >= 2 and max(
-        min(s[1] for s in col) for col in (left, right)
-    ) <= min(max(s[1] for s in col) for col in (left, right)):
-        top = max(s[1] for s in right)
-        return (
-            [s for s in rows if s[1] > top]
-            + [s for s in left if s[1] <= top]
-            + [s for s in right]
-            + [s for s in rows if s not in left + right and s[1] <= top]
-        ), True
-    return rows, False
-
-
-def cmap_for(data):
-    out = {}
-    for kind, block in re.findall(rb"beginbf(char|range)(.*?)endbf\1", data, re.S):
-        entries = values(pdf_tokens(block))
-        for first in entries:
-            last = first if kind == b"char" else next(entries)
-            dest = next(entries)
-            start = int.from_bytes(first, "big")
-            count = min(65536, int.from_bytes(last, "big") - start + 1)
-            for j in range(count):
-                key = (start + j).to_bytes(len(first), "big")
-                if isinstance(dest, list):
-                    value = dest[j]
-                else:
-                    value = (int.from_bytes(dest, "big") + j).to_bytes(len(dest), "big")
-                out[key] = value.decode("utf-16-be", "replace")
-    return out
-
-
-TEXT_MARKS = ("highlight", "underline", "strikeout", "squiggly")
-
-
-def pdf_boxes(rect, quads):
-    boxes = []
-    for i in range(0, len(quads) - 7, 8):
-        xx, yy = quads[i : i + 8 : 2], quads[i + 1 : i + 8 : 2]
-        boxes.append([min(xx), min(yy), max(xx), max(yy)])
-    return boxes or ([rect] if len(rect) == 4 else [])
-
-
-PDF_OBJECT = re.compile(rb"(\d+)\s+(\d+)\s+obj\b(.*?)endobj", re.S)
-
-
-def pdf_trailer(data):
-    # Ignore trailer-like strings within objects, including page content streams.
-    trailer = {}
-
-    def read_gap(gap):
-        for t in re.finditer(rb"\btrailer\s*(?=<<)", gap):
-            trailer.update(as_dict(next(values(pdf_tokens(gap[t.end() :])), {})))
-
-    end = 0
-    for m in PDF_OBJECT.finditer(data):
-        read_gap(data[end : m.start()])
-        end = m.end()
-        head = m[3].split(b"stream", 1)[0]
-        if re.search(rb"/Type\s*/XRef\b", head):
-            d = as_dict(next(values(pdf_tokens(head)), {}))
-            if d.get("/Type") == "/XRef":
-                trailer.update(d)
-    read_gap(data[end:])
-    return trailer
-
-
-def parse_pdf(data, path, stdlib, trailer=None):
-    if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-2048:]:
-        raise ValueError("truncated_pdf")
-    trailer = pdf_trailer(data) if trailer is None else trailer
-    budget = 64000000
-    objects, streams, issues = {}, {}, []
-
-    def resolve(obj):
-        return objects.get(obj[0]) if isinstance(obj, tuple) else obj
-
-    def dictionary(ref):
-        obj = resolve(ref)
-        return obj if isinstance(obj, dict) else {}
-
-    def numbers(ref):
-        seq = resolve(ref)
-        if not isinstance(seq, list):
-            return []
-        try:
-            vals = [float(resolve(v)) for v in seq]
-            return (
-                [int(v) if v.is_integer() else v for v in vals]
-                if all(map(math.isfinite, vals))
-                else []
-            )
-        except (TypeError, ValueError, OverflowError):
-            return []
-
-    pending = {}
-    for m in PDF_OBJECT.finditer(data):
-        num = int(m[1])
-        parts = re.split(rb"\bstream\r?\n|\bstream\r", m[3], 1)
-        objects[num] = next(values(pdf_tokens(parts[0])), None)
-        if len(parts) > 1:
-            pending[num] = (int(m[2]), parts[1].rsplit(b"endstream", 1)[0])
-
-    key = None
-    if isinstance(trailer.get("/Encrypt"), (tuple, dict)):
-        key = empty_key(dictionary(trailer["/Encrypt"]), resolve(trailer["/ID"])[0])
-    for num, (gen, raw) in pending.items():
-        obj = dictionary((num,))
-        if key and obj.get("/Type") != "/XRef":
-            size = resolve(obj.get("/Length"))
-            if not isinstance(size, int) or size < 0:
-                size = len(raw.rstrip(b"\r\n"))
-            raw = decrypt_stream(key, num, gen, raw, size)
-        filters = obj.get("/Filter", []) if isinstance(obj, dict) else []
-        if isinstance(filters, str):
-            filters = [filters]
-        if isinstance(obj, dict) and obj.get("/Subtype") == "/Image":
-            continue
-        try:
-            for filt in filters:
-                if filt in ("/ASCII85Decode", "/A85"):
-                    b85 = raw.strip()
-                    if b85.endswith(b"~>") and not b85.startswith(b"<~"):
-                        b85 = b"<~" + b85
-                    raw = base64.a85decode(b85, adobe=True)
-                elif filt in ("/ASCIIHexDecode", "/AHx"):
-                    raw = bytes.fromhex(raw.strip().rstrip(b">").decode("ascii"))
-                elif filt in ("/FlateDecode", "/Fl"):
-                    raw = zlib.decompressobj().decompress(raw, budget + 1)
-                    require(len(raw) <= budget, "PDF stream limit")
-                else:
-                    raise ValueError("unsupported PDF filter")
-        except (ValueError, zlib.error):
-            issues.append("stream_decode_error")
-            continue
-        budget -= len(raw)
-        require(budget >= 0, "PDF stream limit")
-        streams[num] = raw
-        if isinstance(obj, dict) and obj.get("/Type") == "/ObjStm":
-            try:
-                first = int(obj["/First"])
-                idx = list(map(int, raw[:first].split()))
-                if not 0 < first < len(raw) or not idx or len(idx) % 2:
-                    raise ValueError("invalid index")
-                for k, off in zip(idx[::2], idx[1::2]):
-                    if not 0 <= off < len(raw) - first:
-                        raise ValueError("invalid offset")
-                    objects[k] = next(values(pdf_tokens(raw[first + off :])))
-            except (
-                KeyError,
-                ValueError,
-                TypeError,
-                OverflowError,
-                StopIteration,
-                RecursionError,
-            ):
-                issues.append("invalid_object_stream")
-    meta, marks, pages, columns = {}, [], [], []
-    for i in re.findall(rb"/Info\s+(\d+)\s+\d+\s+R", data):
-        d = dictionary((int(i),))
-        for field in [
-            "Title",
-            "Author",
-            "Subject",
-            "Keywords",
-            "CreationDate",
-            "DOI",
-            "ModDate",
-        ]:
-            if d.get("/" + field):
-                meta[field.lower()] = pdfstr(resolve(d["/" + field]))
-    if key:
-        meta.clear()
-    tree, seen = [], set()
-
-    def descend(node, inherited):
-        d = resolve(node)
-        if not isinstance(d, dict) or id(d) in seen:
-            return
-        seen.add(id(d))
-        params = {
-            **inherited,
-            **{k: d[k] for k in ["/MediaBox", "/Resources", "/Rotate"] if k in d},
-        }
-        if d.get("/Type") == "/Page":
-            tree.append({**params, **d})
-        for child in resolve(d.get("/Kids")) or []:
-            descend(child, params)
-
-    for d in objects.values():
-        if isinstance(d, dict) and d.get("/Type") == "/Catalog":
-            descend(d.get("/Pages"), {})
-    if not tree:
-        tree = [d for d in objects.values() if isinstance(d, dict) and d.get("/Type") == "/Page"]
-        issues.append("page_order_unverified")
-    if not tree:
-        raise ValueError("no_page_tree")
-    has_content = False
-    for p, d in enumerate(tree, 1):
-        media = numbers(d.get("/MediaBox"))
-        if len(media) != 4:
-            media = [0, 0, 612, 792]
-        contents = d.get("/Contents")
-        refs = resolve(contents) if isinstance(resolve(contents), list) else [contents]
-        spans, maps = [], {}
-        resources = dictionary(d.get("/Resources"))
-        for name, ref in dictionary(resources.get("/Font")).items():
-            font = dictionary(ref)
-            to = font.get("/ToUnicode")
-            if isinstance(to, tuple):
-                try:
-                    maps[name] = cmap_for(streams[to[0]])
-                except Exception:
-                    issues.append("unsupported_cmap")
-            elif font.get("/Subtype") == "/Type0":
-                issues.append("missing_cmap")
-        for ref in refs:
-            if isinstance(ref, tuple):
-                try:
-                    has_content |= bool(streams[ref[0]].strip())
-                    spans.extend(pdf_lines(streams[ref[0]], maps))
-                except Exception:
-                    issues.append("unsupported_page_stream")
-        rows, two = ordered(spans, media[2] - media[0])
-        if two:
-            columns.append(p)
-        pages.append("\n".join(s[2] for s in rows))
-        for index, ref in enumerate(resolve(d.get("/Annots")) or []):
-            a = resolve(ref)
-            if not isinstance(a, dict):
-                issues.append("missing_annotation_object")
-                continue
-            subtype = a.get("/Subtype", "/Other")[1:]
-            rect = numbers(a.get("/Rect"))
-            if len(rect) == 4:
-                x0, y0, x1, y1 = rect
-                rect = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
-            marks.append(dict(page=p, rect=rect, kind=subtype))
-    backend = "stdlib"
-    return dict(
-        text="\f".join(pages),
-        annotations=marks,
-        metadata=meta,
-        issues=sorted(set(issues)),
-        two_column_pages=columns,
-        backend=backend,
-        empty_pages=[i for i, s in enumerate(pages, 1) if not s.strip()],
-    )
-
-
-PDF_BACKENDS = {
-    "fitz": """import fitz
-doc=fitz.open(p)
-if doc.needs_pass and not doc.authenticate(''): raise ValueError('locked')
-pages=[x.get_text('text') for x in doc]""",
-    "pdftotext": None,
-    "pypdf": """from pypdf import PdfReader
-doc=PdfReader(p)
-if doc.is_encrypted and not doc.decrypt(''): raise ValueError('locked')
-pages=[x.extract_text() or '' for x in doc.pages]""",
-    "pdfminer": "from pdfminer.high_level import extract_text\npages=extract_text(p).split('\\f')",
-    "pdfplumber": "import pdfplumber\npages=[x.extract_text() or '' for x in pdfplumber.open(p,password='').pages]",
-}
-
-
-BAD_GLYPH = re.compile(r"�|\(cid:\d+\)")
-UNSAFE_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f]")
-MIN_READABLE = 20
-
-
-def clean(s):
-    return any(c.isalnum() for c in s) and not (BAD_GLYPH.search(s) or UNSAFE_CONTROL.search(s))
-
-
-def extract_pdf(path, stdlib_only=False):
-    path = readable(path)
-    raw = path.read_bytes()
-    try:
-        trailer = pdf_trailer(raw)
-    except (ValueError, TypeError, RecursionError):
-        # A malformed trailer must not allow an unchecked stdlib decode.
-        trailer = None
-    locked = isinstance((trailer or {}).get("/Encrypt"), (tuple, dict))
-    images = len(re.findall(rb"/Subtype\s*/Image\b", raw))
-    issues = []
-    attempts = []
-    text = ""
-    engine = "none"
-    base = {}
-    best_fallback = None
-
-    def consider(out, name):
-        nonlocal text, engine, best_fallback
-        if clean(out):
-            text, engine = out, name
-            return True
-        readable, lost = BAD_GLYPH.subn("", out)
-        count = sum(c.isalnum() for c in readable)
-        if count >= MIN_READABLE and lost * 10 < count + lost:
-            score = (count, -lost)
-            if best_fallback is None or score > best_fallback[0]:
-                best_fallback = score, name, UNSAFE_CONTROL.sub("", out)
-        return False
-
-    if b"%%EOF" not in raw[-2048:] or b"%PDF-" not in raw[:1024]:
-        issues.append("truncated_pdf")
-    else:
-        # Prefer a clean deterministic extraction. Optional readers repair unsupported layouts.
-        try:
-            base = parse_pdf(raw, path, True, trailer)
-            attempts.append("stdlib")
-            if base["text"] and not {"missing_cmap", "unsupported_cmap"}.intersection(
-                base["issues"]
-            ):
-                consider(base["text"], "stdlib")
-        except Exception as exc:
-            issues.append("stdlib:" + type(exc).__name__)
-        incomplete = bool(
-            {"missing_cmap", "unsupported_cmap", "unsupported_page_stream"}.intersection(
-                base.get("issues", [])
-            )
-        )
-        if (not text or incomplete) and not stdlib_only:
-            # A clean prefix is a fallback, not proof of a complete decode.
-            partial = (text, engine)
-            text = ""
-            for name, script in PDF_BACKENDS.items():
-                cmd = ["pdftotext", "-enc", "UTF-8", str(path), "-"]
-                if script:
-                    cmd = [
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        "-c",
-                        "import sys\np=sys.argv[1]\n"
-                        + script
-                        + "\nsys.stdout.buffer.write('\\f'.join(pages).encode())",
-                        str(path),
-                    ]
-                attempts.append(name)
-                try:
-                    out = subprocess.run(
-                        cmd, capture_output=True, check=True, timeout=30
-                    ).stdout.decode("utf8", errors="replace")
-                    if incomplete and clean(out) and sum(c.isalnum() for c in out) < MIN_READABLE:
-                        continue
-                    if consider(out, name):
-                        break
-                except (subprocess.SubprocessError, OSError):
-                    pass
-            if (
-                not text
-                and partial[0]
-                and (
-                    not best_fallback
-                    or best_fallback[0][0] <= sum(c.isalnum() for c in partial[0])
-                )
-            ):
-                text, engine = partial
-        issues.extend(base.get("issues", []))
-    status = "ok"
-    if not text and best_fallback:
-        _, engine, text = best_fallback
-        issues.append("partial_glyph_loss")
-    elif not text and (locked or "truncated_pdf" in issues or not images):
-        status = "corrupt_or_encrypted"
-    elif images and sum(c.isalnum() for c in text) < min(MIN_READABLE, max(8, images * 3)):
-        status = "unextractable_scan_layer"
-    # Stream exporters terminate pages. Page-list backends only join them.
-    if engine in ("pdftotext", "pdfminer"):
-        text = text.rstrip("\r\n \t")
-        n = text.count("\f") + 1
-        real_blank = n in base.get("empty_pages", []) and n == base["text"].count("\f") + 1
-        if not real_blank:
-            text = text.removesuffix("\f")
-    pages = (
-        [(i, p.splitlines()) for i, p in enumerate(text.split("\f"), 1)] if status == "ok" else []
-    )
-    meta = base.get("metadata") or {}
-
-    if status == "ok" and any(not any(s.strip() for s in ls) for _, ls in pages):
-        issues.append("empty_pdf_page")
-    return dict(
-        pages=pages,
-        metadata=meta,
-        status=status,
-        extractor=engine,
-        issues=issues,
-        encrypted=locked,
-        attempts=attempts,
-        two_column_pages=base.get("two_column_pages") or [],
-        annotations=base.get("annotations") or [],
-    )
-
-
 WRAPS = (
     "schema",
     "json_schema",
@@ -1027,356 +656,136 @@ KEYS = set(
 )
 
 
-def contract(case):
-    v = case.get("output_contract")
-    notes = ["text_spec: review original instructions"] if "text_spec" in as_dict(v) else []
-    for _ in range(16):
-        if isinstance(v, str):
-            try:
-                v = json.loads(v)
-            except ValueError:
-                break
-        if not isinstance(v, dict) or not v:
-            break
-        inner = None
-        for k in WRAPS:
-            x = v.get(k)
-            if isinstance(x, str) and x.lstrip().startswith("{"):
-                try:
-                    x = json.loads(x)
-                except ValueError:
-                    continue
-            if isinstance(x, dict) and (set(x) & (KEYS | set(WRAPS)) or "summary" in x):
-                inner = x.copy()
-                for key in ("$defs", "definitions"):
-                    if key in v:
-                        inner[key] = {**as_dict(v[key]), **as_dict(x.get(key))}
-                break
-        if inner is not None:
-            v = inner
-            continue
-        if set(v) == {"result_json"} and v["result_json"] == "result.json":
-            break
-        if (
-            "properties" in v
-            or "additionalProperties" in v
-            or "$ref" in v
-            or v.get("type") == "object"
-            or "anyOf" in v
-            or "allOf" in v
-            or "oneOf" in v
-        ):
-            if isinstance(v.get("properties"), dict):
-                v = {
-                    **v,
-                    "properties": {
-                        k: {"type": t} if isinstance(t, str) and t in TYPES else t
-                        for k, t in v["properties"].items()
-                    },
-                }
-            return v, notes
-        props = {k: {"type": t} for k, t in v.items() if isinstance(t, str) and t in TYPES}
-        props.update(
-            {
-                k: t
-                for k, t in v.items()
-                if k not in KEYS and isinstance(t, dict) and set(t) & KEYS
+def _normalize_schema_types(node):
+    if isinstance(node, dict):
+        props = node.get("properties")
+        if isinstance(props, dict):
+            node = {
+                **node,
+                "properties": {
+                    k: (
+                        {"type": t}
+                        if isinstance(t, str) and t in TYPES
+                        else _normalize_schema_types(t)
+                    )
+                    for k, t in props.items()
+                },
             }
-        )
-        if props:
-            return (
-                dict(
-                    type="object",
-                    properties=props,
-                    required=as_list(v.get("required")),
-                    **{
-                        k: v[k]
-                        for k in ("$defs", "definitions", "additionalProperties")
-                        if k in v
-                    },
-                ),
-                notes,
-            )
-        break
-    if v:
-        notes.append("text_spec: review original instructions")
-    return load(ROOT / "schemas/result_fallback.schema.json"), notes
+        for key in ("items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems"):
+            if isinstance(node.get(key), dict):
+                node = {**node, key: _normalize_schema_types(node[key])}
+        for key in ("allOf", "anyOf", "oneOf"):
+            if isinstance(node.get(key), list):
+                node = {**node, key: [_normalize_schema_types(x) for x in node[key]]}
+        for key in ("$defs", "definitions"):
+            if isinstance(node.get(key), dict):
+                node = {**node, key: {k: _normalize_schema_types(v) for k, v in node[key].items()}}
+    return node
+
+
+def contract(case):
+    fallback = load(ROOT / "schemas/result_fallback.schema.json")
+    schema, notes = _cs.discover_output_contract(as_dict(case), fallback_schema=fallback)
+    schema = _normalize_schema_types(schema)
+    return schema, notes
 
 
 def deref(s, root):
-    seen = set()
-    while "$ref" in s:
-        ref = s["$ref"]
-        require(ref.startswith("#/") and ref not in seen, "unsupported reference")
-        seen.add(ref)
-        item = root
-        for k in ref[2:].split("/"):
-            name = k.replace("~1", "/").replace("~0", "~")
-            item = item[int(name)] if isinstance(item, list) else item[name]
-        s = {**item, **{k: v for k, v in s.items() if k != "$ref"}}
-    return s
+    return _cs.deref(s, root)
 
 
-def validate_against_contract(value, schema, notes=None, *, root=None):
-    def validate(v, s, path):
-        if isinstance(s, bool):
-            return [] if s else [path + " prohibited"]
-        s = deref(s, schema if root is None else root)
-        if notes is not None:
-            for k in sorted(set(s) - KEYS):
-                if "annotation " + k not in notes:
-                    notes.append("annotation " + k)
-        if v is None and s.get("nullable"):
-            return []
-        errors = []
-        for key in ("anyOf", "oneOf", "allOf"):
-            if key in s:
-                xs = [not validate(v, b, path) for b in s[key]]
-                if not dict(anyOf=any(xs), oneOf=sum(xs) == 1, allOf=all(xs))[key]:
-                    errors.append(path + " " + key)
-        if "enum" in s and v not in s["enum"] or "const" in s and v != s["const"]:
-            errors.append(path + " enum/const")
-        ty = s.get("type")
-        if ty and not any(
-            t in TYPES
-            and isinstance(v, TYPES[t])
-            and not (isinstance(v, bool) and t in ("number", "integer"))
-            for t in (ty if isinstance(ty, list) else [ty])
-        ):
-            return errors + [path + " type"]
-        if isinstance(v, dict):
-            props = as_dict(s.get("properties"))
-            errors.extend(
-                path + "." + k + " required" for k in as_list(s.get("required")) if k not in v
-            )
-            for k, x in v.items():
-                child = props[k] if k in props else s.get("additionalProperties", True)
-                if child is not True:
-                    errors += validate(x, child, path + "." + k)
-        elif isinstance(v, list) and "items" in s:
-            for i, x in enumerate(v):
-                errors += validate(x, s["items"], path + f"[{i}]")
-        if isinstance(v, str) and s.get("pattern") and not re.search(s["pattern"], v):
-            errors.append(path + " pattern")
-        if isinstance(v, (str, list, int, float)):
-            n = len(v) if isinstance(v, (str, list)) else v
-            low, high = (
-                ("minLength", "maxLength")
-                if isinstance(v, str)
-                else (("minItems", "maxItems") if isinstance(v, list) else ("minimum", "maximum"))
-            )
-            if (s.get(low) is not None and n < s[low]) or (
-                s.get(high) is not None and n > s[high]
-            ):
-                errors.append(path + " bounds")
-        return errors
-
-    return validate(value, schema, "$")
+def validate_against_contract(
+    value,
+    schema,
+    notes=None,
+    *,
+    root=None,
+    root_schema=None,
+    accumulator=None,
+    return_details=False,
+):
+    r_schema = root_schema if root_schema is not None else (root if root is not None else schema)
+    return _cs.validate_against_contract(
+        value,
+        schema,
+        notes=notes,
+        root_schema=r_schema,
+        accumulator=accumulator,
+        return_details=return_details,
+    )
 
 
 def schema_choices(spec, root):
-    """Yield groups of simultaneous constraints at a single instance location."""
-    node = as_dict(deref(spec, root))
-    groups = [[node]]
-    for sub in node.get("allOf", []):
-        groups = [a + b for a in groups for b in schema_choices(sub, root)]
-    for key in ("anyOf", "oneOf"):
-        if key in node:
-            groups = [
-                a + b for a in groups for sub in node[key] for b in schema_choices(sub, root)
-            ]
-    return groups
+    return _cs.schema_choices(spec, root)
 
 
 def prune_closed(value, subschema, root_schema=None):
-    if root_schema is None:
-        root_schema = subschema
-    """Project a copy. A closed object restricts keys only at its own level."""
-    if not isinstance(value, (dict, list)):
-        return value
-
-    def child(v, specs):
-        specs = [s for s in specs if isinstance(s, dict) and s]
-        if not specs:
-            return v
-        spec = specs[0] if len(specs) == 1 else {"allOf": specs}
-        return prune_closed(v, spec, root_schema)
-
-    def project_group(group):
-        if isinstance(value, list):
-            items = [s.get("items") for s in group]
-            return [child(x, items) for x in value]
-        result = {}
-        for key, x in value.items():
-            specs = [
-                s.get("properties", {}).get(key, s.get("additionalProperties", True))
-                for s in group
-            ]
-            if any(
-                s.get("additionalProperties") is False and key not in s.get("properties", {})
-                for s in group
-            ):
-                continue
-            result[key] = child(x, specs)
-        return result
-
-    def retained(x):
-        if isinstance(x, dict):
-            return len(x) + sum(map(retained, x.values()))
-        if isinstance(x, list):
-            return sum(map(retained, x))
-        return 0
-
-    groups = schema_choices(subschema, root_schema)
-    if len(groups) <= 1:
-        return project_group(groups[0]) if groups else value
-
-    # Check the whole union (including oneOf exclusivity) before preferring
-    # the projection that retains the most fields.
-    def rank(candidate):
-        errors = validate_against_contract(candidate, subschema, root=root_schema)
-        return -len(errors), retained(candidate)
-
-    return max(map(project_group, groups), key=rank)
+    root = root_schema if root_schema is not None else subschema
+    # For a simple object schema, a flat row projection is just a key filter.
+    # Leave all conditionals, nested contracts and validation to the engine.
+    if (not isinstance(value, dict) or not isinstance(subschema, dict)
+            or subschema.keys() - {"$schema", "$defs", "definitions", "title", "description",
+                                    "type", "properties", "required", "additionalProperties"}):
+        return _cs.prune_closed(value, subschema, root)
+    arrays = {}
+    props = as_dict(subschema.get("properties"))
+    for name, spec in props.items():
+        rows = value.get(name)
+        if not (isinstance(rows, list) and rows and isinstance(spec, dict)
+                and spec.get("type") == "array"
+                and not spec.keys() - {"type", "items", "minItems", "maxItems"}):
+            continue
+        row = spec.get("items")
+        if isinstance(row, dict) and set(row) == {"$ref"}:
+            row = deref(row, root)
+        if (not isinstance(row, dict) or row.get("type") != "object"
+                or row.keys() - {"type", "properties", "additionalProperties", "required"}
+                or row.get("additionalProperties", True) not in (True, False)):
+            continue
+        keys = as_dict(row.get("properties"))
+        if any(v != {} for v in keys.values()):
+            continue
+        if row.get("additionalProperties") is False:
+            rows = [{k: v for k, v in x.items() if k in keys} if isinstance(x, dict) else x
+                    for x in rows]
+        arrays[name] = rows
+    if arrays:
+        props = {k: {} if k in arrays else v for k, v in props.items()}
+        return _cs.prune_closed({**value, **arrays}, {**subschema, "properties": props}, root)
+    return _cs.prune_closed(value, subschema, root)
 
 
 def property_specs(schema, name):
-    for group in schema_choices(schema, schema):
-        if any(
-            s.get("additionalProperties") is False and name not in s.get("properties", {})
-            for s in group
-        ):
-            continue
-        yield {"allOf": [s["properties"][name] for s in group if name in s.get("properties", {})]}
+    return _cs.property_specs(schema, name)
 
 
 def status_of(schema, success):
-    specs = list(property_specs(schema, "status"))
-    if not specs:
-        return None
-    words = (
-        (
-            "complete",
-            "completed",
-            "ok",
-            "success",
-            "succeeded",
-            "done",
-            "完成",
-            "已完成",
-        )
-        if success
-        else (
-            "partial",
-            "incomplete",
-            "partial_success",
-            "in_progress",
-            "degraded",
-            "needs_review",
-            "warning",
-            "failed",
-            "部分完成",
-            "未完成",
-        )
-    )
-    for spec in specs:
-        for group in schema_choices(spec, schema):
-            for s in group:
-                for x in [*as_list(s.get("enum")), s.get("const")]:
-                    if str(x).lower() in words and not validate_against_contract(
-                        x, spec, root=schema
-                    ):
-                        return x
-    return words[0]
+    return _cs.status_of(schema, success)
 
 
 def with_status(obj, schema, success):
-    result = dict(obj)
-    state = status_of(schema, success)
-    if state is not None:
-        result["status"] = state
-    return result
+    return _cs.with_status(obj, schema, success)
 
 
 def downgrade(obj, schema, errors):
-    result = with_status(obj, schema, False)
-    for k in ("uncertainty", "change_records"):
-        if isinstance(result.get(k), list):
-            result[k] = result[k] + ["blocking_issues " + str(e)[:250] for e in errors[:20]]
-    return prune_closed(result, schema, schema)
+    return _cs.downgrade(obj, schema, errors)
 
 
-@contextmanager
-def office(path):
-    with zipfile.ZipFile(path) as archive:
-        for entry in archive.infolist():
-            require(entry.file_size <= 500 * entry.compress_size, "office compression ratio")
-        yield archive
-
-
-def xlsx(path):
-    def xml(k):
-        return ET.fromstring(z.read(k))
-
-    def content(x):
-        return "".join(t.text or "" for t in x.iterfind(".//{*}t"))
-
-    with office(path) as z:
-        shared = (
-            [content(x) for x in xml("xl/sharedStrings.xml")]
-            if "xl/sharedStrings.xml" in z.namelist()
-            else []
-        )
-        dates = set()
-        if "xl/styles.xml" in z.namelist():
-            styles = xml("xl/styles.xml")
-            custom = {
-                x.get("numFmtId"): re.sub(r'\[[^]]*\]|"[^"]*"|\\.', "", x.get("formatCode") or "")
-                for x in styles.findall(".//{*}numFmt")
-            }
-            for i, x in enumerate(styles.findall("{*}cellXfs/{*}xf")):
-                f = x.get("numFmtId") or "0"
-                if int(f) in [*range(14, 23), 45, 46, 47] or re.search(
-                    "[ymdhs]", custom.get(f) or "", re.I
-                ):
-                    dates.add(i)
-        for k in sorted(z.namelist()):
-            if not re.match(r"xl/worksheets/[^/]+\.xml$", k):
-                continue
-            rows = []
-            for r in xml(k).iterfind(".//{*}row"):
-                row = []
-                for c in r.findall("{*}c"):
-                    col = 0
-                    for a in re.findall("[A-Z]", c.get("r") or ""):
-                        col = 26 * col + ord(a) - 64
-                    row += [""] * (min(16384, col) - 1 - len(row))
-                    v = c.findtext("{*}v") or ""
-                    t = c.get("t") or "n"
-                    if t == "inlineStr":
-                        v = content(c)
-                    elif t == "s" and v:
-                        v = shared[int(v)]
-                    elif (
-                        t == "n"
-                        and v
-                        and not re.fullmatch(r"[12]\d{3}", v)
-                        and int(c.get("s") or 0) in dates
-                    ):
-                        v = (
-                            (datetime.datetime(1899, 12, 30) + datetime.timedelta(days=float(v)))
-                            .isoformat()
-                            .removesuffix("T00:00:00")
-                        )
-                    row.append(v)
-                rows.append(row)
-            yield Path(k).stem, rows
-
-
-ABSTRACT_LABEL = re.compile(
-    r"^(Methods?|Results?|Background|Conclusion|目的|方法|结果)[:：]", re.I
-)
-MISSING = {"", "NA", "N/A", "NaN", "ND", "NULL"}
+def early_partial_result(case_id, schema, sources, uncertainty, extra=None):
+    base = {}
+    if isinstance(schema, dict):
+        for k, pspec in as_dict(schema.get("properties")).items():
+            if k in as_list(schema.get("required")):
+                base[k] = _cs.build_schema_placeholder(pspec, schema)
+    base.update(
+        case_id=case_id,
+        sources=sources,
+        uncertainty=list(uncertainty) or ["coverage pending"],
+        change_records=["inventory complete"],
+    )
+    if isinstance(extra, dict):
+        base.update(extra)
+    return prune_closed(with_status(base, schema, False), schema, schema)
 
 
 class TraceLogger:
@@ -1385,109 +794,6 @@ class TraceLogger:
 
     def log(self, *args, **kw):
         trace(self.work, *args, **kw)
-
-
-def bib_entries(text, issues):
-    macros = {}
-    pat = re.compile(r"(?im)(?:^[ \t]*|(?<=[})])[ \t]*)@([\w-]+)\s*([({])")
-    markers = list(pat.finditer(text))
-    for n, m in enumerate(markers):
-        kind = m[1].lower()
-        if kind in ("preamble", "comment"):
-            continue
-        t = text[m.end() : markers[n + 1].start() if n + 1 < len(markers) else len(text)].strip()
-        close = "}" if m[2] == "{" else ")"
-        try:
-            rec = {"type": kind}
-            if kind != "string":
-                rec["bibkey"], t = t.split(",", 1)
-            while True:
-                t = t.lstrip(" \t\r\n,")
-                if t.startswith(close):
-                    break
-                key = re.match(r"([A-Za-z0-9_.:/-]+)\s*=\s*", t)
-                field = key[1].lower()
-                t = t[key.end() :]
-                parts = []
-                while True:
-                    t = t.lstrip()
-                    if t[0] in '{"':
-                        end = "}" if t[0] == "{" else '"'
-                        depth = 0
-                        j = 1
-                        while j < len(t):
-                            c = t[j]
-                            if c == "\\":
-                                j += 2
-                                continue
-                            if depth == 0 and c == end:
-                                break
-                            depth += (c == "{") - (c == "}")
-                            j += 1
-                        require(j < len(t), "unterminated")
-                        parts.append(t[1:j])
-                        t = t[j + 1 :]
-                    else:
-                        bare = re.match(r"[^,\s#})]+", t)[0]
-                        parts.append(macros.get(bare.lower(), bare))
-                        t = t[len(bare) :]
-                    t = t.lstrip()
-                    if not t.startswith("#"):
-                        break
-                    t = t[1:]
-                rec[field] = "".join(parts)
-            if kind == "string":
-                macros.update({k: v for k, v in rec.items() if k != "type"})
-                continue
-            if "file" in rec:
-                rec["file_paths"] = [
-                    s.strip().strip(":").removesuffix(":PDF") for s in rec["file"].split(";")
-                ]
-            yield rec
-        except (ValueError, TypeError, IndexError, AttributeError):
-            issues.append("bib_entry_malformed")
-            yield {"_corrupt": t}
-
-
-def ris_entries(text):
-    rec = {}
-    last = ""
-    for line in text.splitlines() + ["ER  -"]:
-        m = re.match(r"^([A-Z0-9]{2})\s*-\s*(.*)", line)
-        if not m:
-            if last:
-                rec[last][-1] += "\n" + line
-            continue
-        if m[1] in ("TY", "ER") and rec:
-            yield rec
-            rec = {}
-            last = ""
-        if m[1] != "ER":
-            last = m[1]
-            rec.setdefault(last, []).append(m[2])
-
-
-def sqltables(p):
-    url = readable(p).as_uri() + "?mode=ro"
-    try:
-        db = sqlite3.connect(url + "&immutable=1", uri=True)
-    except sqlite3.Error:
-        db = sqlite3.connect(url, uri=True)
-    try:
-        for (name,) in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ):
-            q = '"' + name.replace('"', '""') + '"'
-            yield (
-                name,
-                [[c[1] for c in db.execute("PRAGMA table_info(" + q + ")")]]
-                + [
-                    ["" if v is None else str(v) for v in r]
-                    for r in db.execute("SELECT * FROM " + q)
-                ],
-            )
-    finally:
-        db.close()
 
 
 RULES = load(ROOT / "config/coverage_and_miss_rules.yaml")
@@ -1510,16 +816,35 @@ PRIVATE_RAW_KEYS = frozenset(
 )
 
 
+@lru_cache(maxsize=1024)
+def _private(key):
+    return key.casefold().replace("-", "_") in PRIVATE_RAW_KEYS
+
+
 def strip_private_raw_fields(obj):
+    # Copy only the paths leading to a removed key. Clean branches are read-only.
+    out = obj
     if isinstance(obj, dict):
-        return {
-            k: strip_private_raw_fields(v)
-            for k, v in obj.items()
-            if k.casefold().replace("-", "_") not in PRIVATE_RAW_KEYS
-        }
-    if isinstance(obj, list):
-        return [strip_private_raw_fields(x) for x in obj]
-    return obj
+        for k, v in obj.items():
+            if _private(k):
+                if out is obj:
+                    out = obj.copy()
+                del out[k]
+            elif isinstance(v, (list, dict)):
+                clean = strip_private_raw_fields(v)
+                if v is not clean:
+                    if out is obj:
+                        out = obj.copy()
+                    out[k] = clean
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            if isinstance(v, (list, dict)):
+                clean = strip_private_raw_fields(v)
+                if v is not clean:
+                    if out is obj:
+                        out = obj.copy()
+                    out[i] = clean
+    return out
 
 
 sanitize_work_raw = strip_private_raw_fields
@@ -1541,179 +866,11 @@ def truth(x):
     return txt(x).lower().strip() in {"yes", "1", "true", "y"}
 
 
-# END PORTABLE
-DOCS = set(".pdf .txt .tex .docx .md .html .htm .xml".split())
-from html.parser import HTMLParser
-
-
-def chunks(a, pages, ext):
-    rows = list(line_chunks(a, pages, ext))
-    yield from rows
-    if ext in DOCS:
-        yield from same_page_chunks(rows)
-
-
-def line_chunks(a, pages, ext):
-    refs = abstract = False
-    sec = "Title"
-    for page, ls in pages:
-        n = 0
-        while n < len(ls):
-            start = n + 1
-            line = ls[n].strip()
-            title = re.sub(r"^\\(?:sub)*section\*?\{(.*)\}$", r"\1", line.strip("# "))
-            code = line.startswith(("```", "~~~"))
-            n += 1
-            if ext in (".json", ".yaml", ".yml"):
-                n = len(ls)
-            elif not line:
-                continue
-            elif code:
-                while n < len(ls):
-                    n += 1
-                    if ls[n - 1].strip().startswith(line[:3]):
-                        break
-            elif line.count("|") >= 2 or (
-                n < len(ls) and "|" in line and re.fullmatch(r"[ |:-]+", ls[n])
-            ):
-                while n < len(ls) and "|" in ls[n]:
-                    n += 1
-            else:
-                if re.fullmatch(
-                    r"[\d. ]*(references|bibliography|works cited|参考文献)[:：]?",
-                    title,
-                    re.I,
-                ):
-                    refs = True
-                    sec = "References"
-                elif BODY_HEADING.fullmatch(title) and not (
-                    abstract and ABSTRACT_LABEL.match(title)
-                ):
-                    if not refs or (
-                        re.search(
-                            r"Appendix|Supplement|Tables|Figures|Extended Data|附录|补充材料",
-                            title,
-                            re.I,
-                        )
-                        and leaves_references(title, line)
-                    ):
-                        refs = abstract = False
-                        sec = title
-                elif not refs and re.fullmatch(
-                    "Abstract|摘要|Statistics|Ethics|Data Availability|Materials and Methods",
-                    title,
-                    re.I,
-                ):
-                    sec = title
-                    abstract = title.lower() in ("abstract", "摘要")
-                elif not refs and line.startswith("#"):
-                    sec = title
-            short = re.sub(r"[^\w.-]", "_", sec)[:28]
-            yield dict(
-                asset_id=a,
-                page=page,
-                section=sec,
-                start=start,
-                end=n,
-                code=code,
-                in_references=refs,
-                anchor=f"[{a}:{short}:p{page}:l{start}-l{n}]",
-                text="\n".join(ls[start - 1 : n]),
-            )
-
-
-def same_page_chunks(rows):
-    """Keep original line numbers, including soft wraps, for review and replay."""
-    window = []
-    for row in rows:
-        line = row["text"].strip()
-        if (
-            row["in_references"]
-            or row["code"]
-            or row["start"] != row["end"]
-            or line.startswith(("#", "\\section", "\\subsection"))
-            or line == row["section"]
-            or "|" in line
-        ):
-            window.clear()
-            continue
-        if window:
-            prev = window[-1]
-            if (
-                prev["page"] != row["page"]
-                or prev["section"] != row["section"]
-                or prev["end"] + 1 != row["start"]
-            ):
-                window.clear()
-        window.append(row)
-        window = window[-3:]
-        for size in range(2, len(window) + 1):
-            first = window[-size]
-            yield dict(
-                first,
-                same_page=True,
-                end=row["end"],
-                last_line=row["anchor"],
-                anchor=first["anchor"].rsplit("-l", 1)[0] + f"-l{row['end']}]",
-                text="\n".join(r["text"] for r in window[-size:]),
-            )
-
-
-def cross_page_chunks(rows):
-    for x, y in zip(rows, rows[1:]):
-        if x.get("same_page") or y.get("same_page"):
-            continue
-        if y["page"] == x["page"] + 1 and not any(
-            z["in_references"] or z["code"] for z in [x, y]
-        ):
-            yield dict(
-                x,
-                text=x["text"] + "\n" + y["text"],
-                cross_page=True,
-                anchor=x["anchor"].split(":l")[0]
-                + f"-p{y['page']}:cross_page:l{x['start']}-l{y['end']}]",
-            )
-
-
-def md_tables(rows):
-    for x in rows:
-        t = x["text"].splitlines()
-        if (
-            not (x["code"] or x["in_references"] or x.get("cross_page"))
-            and len(t) > 1
-            and "|" in t[0]
-            and re.fullmatch("[| :\t-]+", t[1])
-        ):
-            yield [[v.strip() for v in l.strip("| ").split("|")] for l in t[:1] + t[2:]]
-
-
-class HTML(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.buf = []
-        self.hidden = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style"):
-            self.hidden = True
-        if tag in ("p", "h1", "h2", "h3", "li", "br", "div", "tr"):
-            self.buf.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in ("script", "style"):
-            self.hidden = False
-
-    def handle_data(self, data):
-        if not self.hidden:
-            self.buf.append(data)
-
-
-scalar = txt
-bibtex = bib_entries
-prune_for_schema = prune_closed
-
-
 def latex(s):
+    if not any(c in s for c in "{}\\$"):
+        return s
+    s = re.sub(r"\$[_^](\{[^{}$]+\}|[^$]+)\$", r"\1", s)
+    s = re.sub(r"(?<!\\)[_^]\{([^{}]+)\}", r"\1", s)
     return (
         re.sub(r"""\\['"\x60^~=.](?:\{)?([A-Za-z])\}?""", r"\1", s)
         .replace("{", "")
@@ -1721,117 +878,150 @@ def latex(s):
     )
 
 
-def date_value(v):
-    if isinstance(v, dict):
-        parts = as_list(v.get("date-parts"))
-        if parts:
-            return "-".join(str(n).zfill(2) for n in as_list(parts[0]))
-        v = v.get("date-time") or v.get("date")
-    return scalar(v).replace("/", "-").rstrip("-")
+RELATION_KEYS = {
+    "is-preprint-of", "has-preprint", "preprint-of", "updates", "is-updated-by",
+    "is-correction-of", "is-corrected-by", "erratum-for", "replaces", "is-replaced-by",
+}
+CORRECTION_PREFIX = r"^\s*(?:(?:author|publisher)\s+correction|erratum|corrigendum|correction)\s*:\s*"
 
 
-def record(raw):
-    d = {k.lower().replace("-", "_"): v for k, v in raw.items()}
+DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi.org/)")
+DOI_VALID = re.compile(RULES["matching"]["doi"])
+CORRECTION_RX = re.compile(CORRECTION_PREFIX, re.I)
 
-    def get(*keys):
-        return next(
-            (d[k] for k in keys if d.get(k) is not None and d[k] != "" and d[k] != []),
-            "",
-        )
 
-    def val(*keys):
-        return scalar(get(*keys))
-
-    authors = get("authors", "author", "au", "a1", "authorstring", "authorships") or as_dict(
-        d.get("authorlist")
-    ).get("author")
-    names = []
-    for a in many(authors):
-        if isinstance(a, dict):
-            a = as_dict(a.get("author")) or a
-            name = (
-                a.get("display_name")
-                or a.get("fullName")
-                or a.get("name")
-                or ", ".join(
-                    filter(
-                        None,
-                        [
-                            a.get("family") or a.get("lastName"),
-                            a.get("given") or a.get("firstName"),
-                        ],
-                    )
-                )
-            )
-            if name:
-                names.append(str(name))
+def related_dois(relation):
+    result = set()
+    for rel in many(relation):
+        if isinstance(rel, dict):
+            values = [v for k, entries in rel.items()
+                      if k.lower().replace("_", "-") in RELATION_KEYS for v in many(entries)]
         else:
-            names.extend(
-                re.split(r"\s+and\s+|;\s*|,\s*(?=[^,]+ [A-Z]{1,3}(?:,|$))", latex(scalar(a)))
-            )
-    title = latex(val("title", "ti", "t1", "display_name", "标题", "题名"))
-    abstract = val("abstract", "abstracttext", "ab", "n2", "摘要")
-    for key, src in [("title", title), ("abstract", abstract)]:
-        if "\n" in src:
-            cleaned = "\n".join(
-                c["text"]
-                for c in chunks("x", [(1, src.splitlines())], "")
-                if not c["in_references"]
-            )
-            if key == "title":
-                title = cleaned
-            else:
-                abstract = cleaned
-    ids = as_dict(d.get("ids"))
-    return dict(
-        title=title,
-        authors=names,
-        abstract=abstract,
-        doi=val("doi", "do", "doi_norm") or scalar(ids.get("doi")),
-        arxiv_id=val("arxiv", "arxiv_id", "eprint", "arxiv_base_id"),
-        pmid=val("pmid")
-        or scalar(ids.get("pmid"))
-        or (val("id") if val("source") == "MED" else ""),
-        pmcid=val("pmcid") or scalar(ids.get("pmcid")),
-        journal=val("container_title", "journal", "journaltitle", "jo", "jf", "t2", "期刊"),
-        published_date=date_value(
-            get(
-                "published_date",
-                "firstpublicationdate",
-                "published_online",
-                "published_print",
-                "published",
-                "issued",
-                "publication_date",
-                "da",
-                "y1",
-                "date",
-                "py",
-                "出版日期",
-            )
-        ),
-        indexed_date=date_value(
-            get(
-                "indexed_date",
-                "firstindexdate",
-                "indexed",
-                "imported_at",
-                "import_date",
-                "date_added",
-                "local_import_time",
-                "indexed_at",
-                "入库日期",
-            )
-        ),
-        year=val("year", "pubyear", "py", "publication_year"),
-        type=val("type", "ty", "version_state"),
-        version=val("version", "m1", "arxiv_version"),
-        keywords=many(get("keywords", "kw", "keywordlist")),
-        citation_count=get(
-            "citedbycount", "cited_by_count", "is_referenced_by_count", "citation_count"
-        ),
-        raw=raw,
+            values = [rel]
+        for v in values:
+            if isinstance(v, dict):
+                v = v.get("id") or v.get("DOI") or v.get("doi")
+            doi = DOI_PREFIX.sub("", txt(v).strip().lower()).rstrip(".,;")
+            if DOI_VALID.fullmatch(doi):
+                result.add(doi)
+    return sorted(result)
+
+
+def is_correction(kind, title):
+    return txt(kind).strip().lower() in {"erratum", "correction", "corrigendum"} or bool(
+        CORRECTION_RX.match(title)
     )
+
+
+# END PORTABLE
+def scan(i, exclude):
+    def visit(p):
+        for f in sorted(p.iterdir()):
+            rel = f.relative_to(i).as_posix()
+            if rel in exclude:
+                continue
+            if f.is_symlink():
+                try:
+                    escapes = not f.resolve().is_relative_to(i)
+                except (OSError, RuntimeError):
+                    escapes = True
+                yield (
+                    rel,
+                    dict(
+                        issue="skipped_symlink",
+                        symlink_escapes_root=escapes,
+                    ),
+                )
+            elif f.is_dir():
+                if f.stat().st_mode & 0o444 and os.access(f, os.R_OK | os.X_OK):
+                    yield from visit(f)
+                else:
+                    yield rel, dict(issue="directory_unreadable")
+            else:
+                try:
+                    result = dict(sha256=sha(f))
+                except (OSError, ValueError):
+                    result = dict(issue="file_unreadable")
+                yield rel, result
+
+    return dict(visit(i))
+
+
+class _Pattern:
+    """Compile stage-specific patterns once, on first use."""
+    def __init__(self, source, flags=0):
+        self.source = source
+        self.flags = flags
+
+    def __getattr__(self, method):
+        compiled = re.compile(self.source, self.flags)
+        self.__dict__.update(search=compiled.search, finditer=compiled.finditer,
+                             split=compiled.split, fullmatch=compiled.fullmatch, sub=compiled.sub)
+        return getattr(compiled, method)
+
+
+STUDY_SECTION = (
+    r"Introduction|Background|Methods?|Materials?\s+and\s+Methods|Patients?\s+and\s+Methods|"
+    r"Methods\s+and\s+Materials|Evaluation|Study\s+Design|Methodology|Experimental(?:\s+\w+)?|"
+    r"Results(?:\s+and\s+Discussion)?|Discussion|引言|背景|材料与方法|研究方法|方法|结果|讨论"
+)
+BODY_HEADING = _Pattern(
+    r"[#\s\d.IVX-]*(?:Appendix|Supplementary|Supporting Information|Extended Data|Tables|Figures|"
+    rf"{STUDY_SECTION}|Conclusions?|附录|补充材料)"
+    r"(?:\s*(?:[A-Z]\d*|\d+|Materials?|Information|Methods|Tables|Figures))?"
+    r"(?:\s*[:：–—-].*)?",
+    re.I,
+)
+LEX = re.compile(rb"%[^\r\n]*|<<|>>|<[a-fA-F0-9\s]*>|\[|\]|\(|/?[^\s<>\[\]()%/]+")
+REF = re.compile(rb"(\d+)\s+\d+\s+R\b")
+TEXT_MARKS = ("highlight", "underline", "strikeout", "squiggly")
+PDF_OBJECT = re.compile(rb"(\d+)\s+(\d+)\s+obj\b(.*?)endobj", re.S)
+PDF_BACKENDS = {
+    "fitz": """import fitz
+doc=fitz.open(p)
+if doc.needs_pass and not doc.authenticate(''): raise ValueError('locked')
+pages=[x.get_text('text') for x in doc]""",
+    "pdftotext": None,
+    "pypdf": """from pypdf import PdfReader
+doc=PdfReader(p)
+if doc.is_encrypted and not doc.decrypt(''): raise ValueError('locked')
+pages=[x.extract_text() or '' for x in doc.pages]""",
+    "pdfminer": "from pdfminer.high_level import extract_text\npages=extract_text(p).split('\\f')",
+    "pdfplumber": "import pdfplumber\npages=[x.extract_text() or '' for x in pdfplumber.open(p,password='').pages]",
+}
+BAD_GLYPH = re.compile(r"�|\(cid:\d+\)")
+UNSAFE_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f]")
+MIN_READABLE = 20
+ABSTRACT_LABEL = re.compile(
+    r"^(Methods?|Results?|Background|Conclusion|目的|方法|结果)[:：]", re.I
+)
+MISSING = {"", "NA", "N/A", "NaN", "ND", "NULL"}
+DOCS = set(".pdf .txt .tex .docx .md .html .htm .xml".split())
+
+
+# Keep the historical reader API without parsing every format reader in
+# processes that only verify a JSON ledger.
+def _reader(name):
+    def call(*args, **kwargs):
+        import coverage_corpus_inventory
+        return getattr(coverage_corpus_inventory, name)(*args, **kwargs)
+    return call
+
+
+for _name in (
+    'leaves_references', 'pdfstr', 'pdf_tokens', 'values', 'pdf_lines',
+    'ordered', 'cmap_for', 'pdf_boxes', 'pdf_trailer', 'parse_pdf',
+    'clean', 'extract_pdf', 'office', 'xlsx', 'bib_entries',
+    'ris_entries', 'sqltables', 'chunks', 'line_chunks', 'same_page_chunks',
+    'cross_page_chunks', 'md_tables', 'date_value', 'record', 'parse_xml',
+    'content', 'parse_europepmc_xml', 'parse_publisher_xml', 'parse_html_doc',
+):
+    globals()[_name] = _reader(_name)
+
+
+scalar = txt
+bibtex = bib_entries
+prune_for_schema = prune_closed
 
 
 def inventory(w):
@@ -1840,6 +1030,8 @@ def inventory(w):
     roots = [absolute(inv[k]) for k in ("input", "work", "output")]
     separate(*roots)
     _batch_roots.update(roots)
+    _root_names.update(map(str, roots))
+    set_batch_roots(*_batch_roots)
     return inv
 
 
@@ -1848,23 +1040,89 @@ def check_schema(v, name):
     require(not errors, str(errors[:10]))
 
 
+_evidence_cache = {}
+
+
 def evidence(w):
-    return {x["anchor"]: x for x in lines(w / "corpus_chunks.jsonl")}
+    cp = readable(chunks_path(w))
+    st = cp.stat()
+    key = (str(cp.resolve()), st.st_mtime_ns, st.st_size)
+    # A same-size edit with restored mtime still invalidates the parsed evidence.
+    stamp = (st.st_ino, st.st_ctime_ns)
+    cached = _evidence_cache.get(key)
+    if cached is None or cached[0] != stamp:
+        rows = {x["anchor"]: x for x in lines(cp)}
+        _evidence_cache.clear()
+        _evidence_cache[key] = (stamp, rows)
+    return _evidence_cache[key][1]
+
+
+def citation_pairs(row):
+    primary_a = row.get("evidence_anchor") or row.get("anchor") or row.get("source_anchor")
+    primary_q = row.get("evidence_quote") or row.get("quote") or row.get("source_quote")
+    aq = as_dict(row.get("anchor_quotes"))
+    extra_anchors = []
+    for key in ("anchors", "evidence_anchors", "source_anchors"):
+        extra_anchors.extend(many(row.get(key)))
+    pairs = []
+    seen_anchors = set()
+    if isinstance(primary_a, list):
+        extra_anchors = list(primary_a) + extra_anchors
+        primary_a = None
+    if primary_a:
+        q_val = aq[primary_a] if primary_a in aq else primary_q
+        pairs.append((primary_a, q_val))
+        seen_anchors.add(primary_a)
+    for ak, qv in aq.items():
+        if ak not in seen_anchors:
+            pairs.append((ak, qv))
+            seen_anchors.add(ak)
+    for ak in extra_anchors:
+        if ak and ak not in seen_anchors:
+            pairs.append((ak, aq.get(ak, primary_q)))
+            seen_anchors.add(ak)
+    return pairs
+
+
+def cite_errors(row, ev, assets=None, *, verified=None):
+    if not isinstance(row, dict):
+        return ["invalid citation row"]
+    pairs = citation_pairs(row)
+    if not pairs:
+        return ["unverified quote None"]
+
+    def resolve_block(anchor):
+        if anchor in ev:
+            return ev[anchor]
+        if isinstance(anchor, str) and not anchor.startswith("[") and ":" in anchor:
+            alt = f"[{anchor}]"
+            if alt in ev:
+                return ev[alt]
+        return {}
+
+    errs = []
+    for anchor, quote in pairs:
+        cacheable = verified is not None and assets is None and isinstance(quote, str)
+        if cacheable and (anchor, quote) in verified:
+            continue
+        block = resolve_block(anchor)
+        if not (
+            block
+            and not block.get("in_references")
+            and (assets is None or block["asset_id"] in assets)
+            and isinstance(quote, str)
+            and quote.strip()
+            and quote_in_text(quote, block["text"])
+        ):
+            errs.append(f"unverified quote {anchor}")
+        elif cacheable:
+            verified.add((anchor, quote))
+    return errs
 
 
 def prove(row, ev, assets=None):
-    a = row.get("evidence_anchor") or row.get("anchor")
-    q = row.get("evidence_quote") or row.get("quote")
-    block = ev.get(a) or {}
-    require(
-        block
-        and not block.get("in_references")
-        and (assets is None or block["asset_id"] in assets)
-        and isinstance(q, str)
-        and q.strip()
-        and quote_in_text(q, block["text"]),
-        f"unverified quote {a}",
-    )
+    errs = cite_errors(row, ev, assets=assets)
+    require(not errs, errs[0] if len(errs) == 1 else "; ".join(errs))
 
 
 def prose(obj):
@@ -1872,25 +1130,29 @@ def prose(obj):
         yield obj
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            if k not in TAX["skip"]:
+            if k not in TAX["skip"] and k not in ("anchor_quotes", "evidence_anchors", "anchors", "source_anchors"):
                 yield from prose(v)
     elif isinstance(obj, list):
         for v in obj:
             yield from prose(v)
 
 
-def clauses(s):
-    return re.split(
+_OVERCLAIM = _Pattern(TAX["overclaim"], re.I)
+_NEGATION = _Pattern(TAX["negation"], re.I)
+_CLAUSES = _Pattern(
         r"[\n。;；!?！？]|(?<!\d)(?<!\bcf)(?<!\bFig)(?<!\bFigs)(?<!\bvs)"
-        r"(?<!\bal)(?<!\bDr)(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s+[A-Z0-9\u4e00-\u9fff]|$)"
+        r"(?<!\bal)(?<!\bDr)(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s+(?:[A-Z0-9]|(?-i:[\u4e00-\u9fff]))|$)"
         r"|但是?|然而|不过|(?<!冷|忘|退)却|反而|(?<!从|因|进)而(?=\s*(?:iter_?\d+|Q\d+))|\b(?:but|however|yet|nevertheless)\b",
-        s,
-        flags=re.I,
-    )
+        re.I,
+)
+
+
+def clauses(s):
+    return _CLAUSES.split(s)
 
 
 def negated(s):
-    return bool(re.search(TAX["negation"], s, re.I))
+    return bool(_NEGATION.search(s))
 
 
 def overclaim_scan(value):
@@ -1898,80 +1160,9 @@ def overclaim_scan(value):
         m.group()
         for s in prose(value)
         for c in clauses(s)
-        for m in re.finditer(TAX["overclaim"], c, re.I)
+        for m in _OVERCLAIM.finditer(c)
         if not negated(c[: m.start()])
     ]
-
-
-def parse_xml(text):
-    require(not re.search(r"<!ENTITY", text, re.I), "unsafe xml")
-    root = ET.fromstring(text)
-    for e in root.iter():
-        e.tag = e.tag.split("}")[-1]
-    return root
-
-
-def content(e):
-    return "" if e is None else "".join(e.itertext()).strip()
-
-
-def parse_europepmc_xml(root):
-    for n in root.iter("result"):
-        yield {e.tag: content(e) for e in n}
-
-
-def parse_publisher_xml(root):
-    refs = []
-    for parent in root.iter():
-        for child in list(parent):
-            if child.tag.lower() in ("ref-list", "referencelist"):
-                refs.append(content(child))
-                parent.remove(child)
-    meta = {e.get("pub-id-type", "id"): content(e) for e in root.iter("article-id")}
-    for node in root.findall(".//ArticleIdList/ArticleId"):
-        key = node.get("IdType", "").lower()
-        if key in ("pubmed", "pmc", "doi"):
-            meta[{"pubmed": "pmid", "pmc": "pmcid"}.get(key, key)] = content(node)
-    pmid = content(root.find(".//PMID"))
-    if pmid:
-        meta["pmid"] = pmid
-    meta.update(
-        title=content(root.find(".//article-title")) or content(root.find(".//ArticleTitle")),
-        authors=[
-            content(e)
-            for e in root.findall(".//contrib//surname") + root.findall(".//Author/LastName")
-        ],
-        abstract=content(root.find(".//abstract")) or content(root.find(".//Abstract")),
-        year=content(root.find(".//pub-date/year")) or content(root.find(".//PubDate/Year")),
-    )
-    body = "\n".join(
-        content(e)
-        for e in root.iter()
-        if e.tag in ("article-title", "title", "p", "ArticleTitle", "AbstractText")
-    )
-    return meta, (body or content(root)) + ("\nReferences\n" + "\n".join(refs) if refs else "")
-
-
-def parse_html_doc(text):
-    class Doc(HTML):
-        def handle_starttag(self, tag, attrs):
-            super().handle_starttag(tag, attrs)
-            a = dict(attrs)
-            k = (a.get("name") or "").lower()
-            if k.startswith("citation_"):
-                meta[k[9:]].append(a.get("content") or "")
-            if tag.startswith("h") and tag[1:].isdigit():
-                self.buf.append("\n")
-
-        def handle_endtag(self, tag):
-            super().handle_endtag(tag)
-            if tag in ("p", "div", "li", "br") or tag.startswith("h"):
-                self.buf.append("\n")
-
-    meta = defaultdict(list)
-    doc = Doc()
-    doc.feed(text)
-    return dict(meta), "".join(doc.buf)
 
 
 def estimate_tokens(s):
@@ -1982,3 +1173,10 @@ def estimate_tokens(s):
 
 
 execute = run
+
+__all__ = [k for k in globals() if not k.startswith("_")]
+if _core_package == "harness_core":
+    __all__ += ["ErrorAccumulator", "AccumulatedValidationError"]
+else:
+    ErrorAccumulator = _defer("error_accumulator", "ErrorAccumulator")
+    __all__.append("ErrorAccumulator")

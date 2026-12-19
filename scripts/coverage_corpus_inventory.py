@@ -2,44 +2,1119 @@
 
 from common import *
 
+
+def leaves_references(title, line):
+    if len(title) > 80 or re.search(
+        r"[.。]$|https?://|doi|\b(?:19|20)\d{2}\b|10\.\d+/", title, re.I
+    ):
+        return False
+    parts = re.split(r"[:：–—-]", title.lstrip("- "), maxsplit=1)
+    if len(parts) == 1 or not parts[1].strip():
+        return True
+    head, subtitle = parts
+    if re.search(
+        r"\b(?:press|publisher\w*|springer|elsevier|wiley|proceedings|journal|vol|pp?|pages?|eds?|"
+        r"et al|review)\b|^\s*in\b|\d+\s*[-–—]\s*\d+|出版社|综述|第.+页",
+        subtitle,
+        re.I,
+    ):
+        return False
+    return bool(
+        re.match(r"^(?:#|\d|[IVX]+\.|\\(?:sub)*section)", line)
+        or re.search(
+            r"\b(?:Appendix|Supplementary|Supporting Information|Extended Data)\b|附录|补充材料",
+            head,
+            re.I,
+        )
+    )
+
+
+def pdfstr(b):
+    if not isinstance(b, bytes):
+        return str(b or "")
+    if b.startswith((b"\xfe\xff", b"\xff\xfe")):
+        return b.decode("utf-16", "replace")
+    try:
+        return b.decode()
+    except UnicodeError:
+        return b.decode("cp1252", "replace")
+
+
+def pdf_tokens(data):
+    i = 0
+    while True:
+        m = LEX.search(data, i)
+        if not m:
+            return
+        t, i = m[0], m.end()
+        if t.startswith(b"%"):
+            continue
+        if t == b"(":
+            depth, buf = 1, bytearray()
+            while i < len(data) and depth:
+                c = data[i : i + 1]
+                i += 1
+                if c == b"\\":
+                    octal = re.match(rb"[0-7]{1,3}", data[i : i + 3])
+                    if octal:
+                        buf.append(int(octal[0], 8) % 256)
+                        i += len(octal[0])
+                        continue
+                    c = data[i : i + 1]
+                    i += 1
+                    if c in (b"\r", b"\n"):
+                        i += int(c == b"\r" and data[i : i + 1] == b"\n")
+                        continue
+                    c = {
+                        b"n": b"\n",
+                        b"r": b"\r",
+                        b"t": b"\t",
+                        b"b": b"\b",
+                        b"f": b"\f",
+                    }.get(c, c)
+                else:
+                    depth += (c == b"(") - (c == b")")
+                if depth:
+                    buf.extend(c)
+            yield bytes(buf)
+        elif t.startswith(b"<") and t != b"<<":
+            h = b"".join(t[1:-1].split())
+            yield bytes.fromhex((h + b"0" * (len(h) % 2)).decode())
+        elif re.fullmatch(rb"[+-]?(?:\d+\.?\d*|\.\d+)", t):
+            ref = PDF_REF.match(data, m.start())
+            if ref:
+                yield (int(t),)
+                i = ref.end()
+            else:
+                yield float(t) if b"." in t else int(t)
+        else:
+            yield t.decode("latin1")
+
+
+def values(stream):
+    for t in stream:
+        if t in ("]", ">>"):
+            return
+        if t in ("[", "<<"):
+            a = list(values(stream))
+            yield a if t == "[" else dict(zip(a[::2], a[1::2]))
+        else:
+            yield t
+
+
+def pdf_lines(stream, maps):
+    x = y = ox = oy = leading = 0
+    sx = sy = 1
+    size, font, stack, spans = 12, "", [], []
+    ctm = (1, 0, 0, 1, 0, 0)
+    saved = []
+
+    def point(x, y):
+        a, b, c, d, e, f = ctm
+        return a * x + c * y + e, b * x + d * y + f
+
+    for op in values(pdf_tokens(stream)):
+        if not isinstance(op, str) or op.startswith("/"):
+            stack.append(op)
+            continue
+        args, stack = stack, []
+        if op == "q":
+            saved.append(ctm)
+        elif op == "Q" and saved:
+            ctm = saved.pop()
+        elif op == "cm" and len(args) >= 6:
+            a, b, c, d, e, f = args[-6:]
+            A, B, C, D, _, _ = ctm
+            ctm = (
+                a * A + b * C,
+                a * B + b * D,
+                c * A + d * C,
+                c * B + d * D,
+                *point(e, f),
+            )
+        elif op == "BT":
+            x = y = ox = oy = 0
+            sx = sy = 1
+        elif op == "Tf":
+            font, size = args[-2:]
+        elif op == "Tm":
+            sx, sy = args[-6], args[-3]
+            x, y = ox, oy = args[-2:]
+        elif op in ("Td", "TD"):
+            if op == "TD":
+                leading = -args[-1]
+            x = ox = ox + sx * args[-2]
+            y = oy = oy + sy * args[-1]
+        elif op == "TL":
+            leading = args[-1]
+        elif op in ("T*", "'", '"', "Tj", "TJ"):
+            if op in ("T*", "'", '"'):
+                x = ox
+                y = oy = oy - sy * leading
+            if op == "T*":
+                continue
+            cmap = maps.get(font, {})
+
+            def decode(raw):
+                if not cmap:
+                    return pdfstr(raw)
+                n = len(next(iter(cmap)))
+                return "".join(cmap.get(raw[i : i + n], "�") for i in range(0, len(raw), n))
+
+            s = "".join(
+                decode(v) if isinstance(v, bytes) else (" " if v < -120 else "")
+                for v in (args[-1] if op == "TJ" else [args[-1]])
+            )
+            width = sx * size * sum(1 if ord(c) > 255 else 0.5 for c in s)
+            X, Y = point(x, y)
+            if s.strip():
+                spans.append((X, Y, s, abs(point(x + width, y)[0] - X), abs(sy * size * ctm[3])))
+            x += width
+    return spans
+
+
+def ordered(spans, width):
+    rows = sorted(spans, key=lambda s: (-round(s[1], 1), s[0]))
+    # Fax OCR often emits one positioned word per Tj. Its nominal font
+    # widths can extend past the gutter even when the words do not.
+    if (
+        len(rows) > 100
+        and sum(len(s[2].split()) == 1 for s in rows) > 0.9 * len(rows)
+        and sum(0.5 * width <= s[0] <= 0.52 * width for s in rows) > 12
+        and sum(s[0] < 0.25 * width for s in rows) > 12
+    ):
+        lines = []
+        for right_column in (False, True):
+            line = []
+            for span in sorted(rows, key=lambda x: -x[1]):
+                if (span[0] >= width * 0.50) != right_column:
+                    continue
+                if line and line[0][1] - span[1] > 2:
+                    lines.append(line)
+                    line = []
+                line.append(span)
+            if line:
+                lines.append(line)
+        return [
+            (
+                line[0][0],
+                line[0][1],
+                " ".join(s[2].strip() for s in sorted(line, key=lambda x: x[0])),
+                0,
+                line[0][4],
+            )
+            for line in lines
+        ], True
+    left = [s for s in rows if s[0] < width * 0.45 and s[0] + s[3] <= width * 0.54]
+    right = [s for s in rows if s[0] >= width * 0.48]
+    if min(len(left), len(right)) >= 2 and max(
+        min(s[1] for s in col) for col in (left, right)
+    ) <= min(max(s[1] for s in col) for col in (left, right)):
+        top = max(s[1] for s in right)
+        return (
+            [s for s in rows if s[1] > top]
+            + [s for s in left if s[1] <= top]
+            + [s for s in right]
+            + [s for s in rows if s not in left + right and s[1] <= top]
+        ), True
+    return rows, False
+
+
+def cmap_for(data):
+    out = {}
+    for kind, block in re.findall(rb"beginbf(char|range)(.*?)endbf\1", data, re.S):
+        entries = values(pdf_tokens(block))
+        for first in entries:
+            last = first if kind == b"char" else next(entries)
+            dest = next(entries)
+            start = int.from_bytes(first, "big")
+            count = min(65536, int.from_bytes(last, "big") - start + 1)
+            for j in range(count):
+                key = (start + j).to_bytes(len(first), "big")
+                if isinstance(dest, list):
+                    value = dest[j]
+                else:
+                    value = (int.from_bytes(dest, "big") + j).to_bytes(len(dest), "big")
+                out[key] = value.decode("utf-16-be", "replace")
+    return out
+
+
+def pdf_boxes(rect, quads):
+    boxes = []
+    for i in range(0, len(quads) - 7, 8):
+        xx, yy = quads[i : i + 8 : 2], quads[i + 1 : i + 8 : 2]
+        boxes.append([min(xx), min(yy), max(xx), max(yy)])
+    return boxes or ([rect] if len(rect) == 4 else [])
+
+
+def pdf_trailer(data):
+    # Ignore trailer-like strings within objects, including page content streams.
+    trailer = {}
+
+    def read_gap(gap):
+        for t in re.finditer(rb"\btrailer\s*(?=<<)", gap):
+            trailer.update(as_dict(next(values(pdf_tokens(gap[t.end() :])), {})))
+
+    end = 0
+    for m in PDF_OBJECT.finditer(data):
+        read_gap(data[end : m.start()])
+        end = m.end()
+        head = m[3].split(b"stream", 1)[0]
+        if re.search(rb"/Type\s*/XRef\b", head):
+            d = as_dict(next(values(pdf_tokens(head)), {}))
+            if d.get("/Type") == "/XRef":
+                trailer.update(d)
+    read_gap(data[end:])
+    return trailer
+
+
+def parse_pdf(data, path, stdlib, trailer=None):
+    if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-2048:]:
+        raise ValueError("truncated_pdf")
+    trailer = pdf_trailer(data) if trailer is None else trailer
+    budget = 64000000
+    objects, streams, issues = {}, {}, []
+
+    def resolve(obj):
+        return objects.get(obj[0]) if isinstance(obj, tuple) else obj
+
+    def dictionary(ref):
+        obj = resolve(ref)
+        return obj if isinstance(obj, dict) else {}
+
+    def numbers(ref):
+        seq = resolve(ref)
+        if not isinstance(seq, list):
+            return []
+        try:
+            vals = [float(resolve(v)) for v in seq]
+            return (
+                [int(v) if v.is_integer() else v for v in vals]
+                if all(map(math.isfinite, vals))
+                else []
+            )
+        except (TypeError, ValueError, OverflowError):
+            return []
+
+    pending = {}
+    for m in PDF_OBJECT.finditer(data):
+        num = int(m[1])
+        parts = re.split(rb"\bstream\r?\n|\bstream\r", m[3], 1)
+        objects[num] = next(values(pdf_tokens(parts[0])), None)
+        if len(parts) > 1:
+            pending[num] = (int(m[2]), parts[1].rsplit(b"endstream", 1)[0])
+
+    key = None
+    if isinstance(trailer.get("/Encrypt"), (tuple, dict)):
+        key = empty_key(dictionary(trailer["/Encrypt"]), resolve(trailer["/ID"])[0])
+    for num, (gen, raw) in pending.items():
+        obj = dictionary((num,))
+        if key and obj.get("/Type") != "/XRef":
+            size = resolve(obj.get("/Length"))
+            if not isinstance(size, int) or size < 0:
+                size = len(raw.rstrip(b"\r\n"))
+            raw = decrypt_stream(key, num, gen, raw, size)
+        filters = obj.get("/Filter", []) if isinstance(obj, dict) else []
+        if isinstance(filters, str):
+            filters = [filters]
+        if isinstance(obj, dict) and obj.get("/Subtype") == "/Image":
+            continue
+        try:
+            for filt in filters:
+                if filt in ("/ASCII85Decode", "/A85"):
+                    b85 = raw.strip()
+                    if b85.endswith(b"~>") and not b85.startswith(b"<~"):
+                        b85 = b"<~" + b85
+                    raw = base64.a85decode(b85, adobe=True)
+                elif filt in ("/ASCIIHexDecode", "/AHx"):
+                    raw = bytes.fromhex(raw.strip().rstrip(b">").decode("ascii"))
+                elif filt in ("/FlateDecode", "/Fl"):
+                    raw = zlib.decompressobj().decompress(raw, budget + 1)
+                    require(len(raw) <= budget, "PDF stream limit")
+                else:
+                    raise ValueError("unsupported PDF filter")
+        except (ValueError, zlib.error):
+            issues.append("stream_decode_error")
+            continue
+        budget -= len(raw)
+        require(budget >= 0, "PDF stream limit")
+        streams[num] = raw
+        if isinstance(obj, dict) and obj.get("/Type") == "/ObjStm":
+            try:
+                first = int(obj["/First"])
+                idx = list(map(int, raw[:first].split()))
+                if not 0 < first < len(raw) or not idx or len(idx) % 2:
+                    raise ValueError("invalid index")
+                for k, off in zip(idx[::2], idx[1::2]):
+                    if not 0 <= off < len(raw) - first:
+                        raise ValueError("invalid offset")
+                    objects[k] = next(values(pdf_tokens(raw[first + off :])))
+            except (
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                StopIteration,
+                RecursionError,
+            ):
+                issues.append("invalid_object_stream")
+    meta, marks, pages, columns = {}, [], [], []
+    for i in re.findall(rb"/Info\s+(\d+)\s+\d+\s+R", data):
+        d = dictionary((int(i),))
+        for field in [
+            "Title",
+            "Author",
+            "Subject",
+            "Keywords",
+            "CreationDate",
+            "DOI",
+            "ModDate",
+        ]:
+            if d.get("/" + field):
+                meta[field.lower()] = pdfstr(resolve(d["/" + field]))
+    if key:
+        meta.clear()
+    tree, seen = [], set()
+
+    def descend(node, inherited):
+        d = resolve(node)
+        if not isinstance(d, dict) or id(d) in seen:
+            return
+        seen.add(id(d))
+        params = {
+            **inherited,
+            **{k: d[k] for k in ["/MediaBox", "/Resources", "/Rotate"] if k in d},
+        }
+        if d.get("/Type") == "/Page":
+            tree.append({**params, **d})
+        for child in resolve(d.get("/Kids")) or []:
+            descend(child, params)
+
+    for d in objects.values():
+        if isinstance(d, dict) and d.get("/Type") == "/Catalog":
+            descend(d.get("/Pages"), {})
+    if not tree:
+        tree = [d for d in objects.values() if isinstance(d, dict) and d.get("/Type") == "/Page"]
+        issues.append("page_order_unverified")
+    if not tree:
+        raise ValueError("no_page_tree")
+    has_content = False
+    for p, d in enumerate(tree, 1):
+        media = numbers(d.get("/MediaBox"))
+        if len(media) != 4:
+            media = [0, 0, 612, 792]
+        contents = d.get("/Contents")
+        refs = resolve(contents) if isinstance(resolve(contents), list) else [contents]
+        spans, maps = [], {}
+        resources = dictionary(d.get("/Resources"))
+        for name, ref in dictionary(resources.get("/Font")).items():
+            font = dictionary(ref)
+            to = font.get("/ToUnicode")
+            if isinstance(to, tuple):
+                try:
+                    maps[name] = cmap_for(streams[to[0]])
+                except Exception:
+                    issues.append("unsupported_cmap")
+            elif font.get("/Subtype") == "/Type0":
+                issues.append("missing_cmap")
+        for ref in refs:
+            if isinstance(ref, tuple):
+                try:
+                    has_content |= bool(streams[ref[0]].strip())
+                    spans.extend(pdf_lines(streams[ref[0]], maps))
+                except Exception:
+                    issues.append("unsupported_page_stream")
+        rows, two = ordered(spans, media[2] - media[0])
+        if two:
+            columns.append(p)
+        pages.append("\n".join(s[2] for s in rows))
+        for index, ref in enumerate(resolve(d.get("/Annots")) or []):
+            a = resolve(ref)
+            if not isinstance(a, dict):
+                issues.append("missing_annotation_object")
+                continue
+            subtype = a.get("/Subtype", "/Other")[1:]
+            rect = numbers(a.get("/Rect"))
+            if len(rect) == 4:
+                x0, y0, x1, y1 = rect
+                rect = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+            marks.append(dict(page=p, rect=rect, kind=subtype))
+    backend = "stdlib"
+    return dict(
+        text="\f".join(pages),
+        annotations=marks,
+        metadata=meta,
+        issues=sorted(set(issues)),
+        two_column_pages=columns,
+        backend=backend,
+        empty_pages=[i for i, s in enumerate(pages, 1) if not s.strip()],
+    )
+
+
+def clean(s):
+    return any(c.isalnum() for c in s) and not (BAD_GLYPH.search(s) or UNSAFE_CONTROL.search(s))
+
+
+def extract_pdf(path, stdlib_only=False):
+    path = readable(path)
+    raw = path.read_bytes()
+    try:
+        trailer = pdf_trailer(raw)
+    except (ValueError, TypeError, RecursionError):
+        # A malformed trailer must not allow an unchecked stdlib decode.
+        trailer = None
+    locked = isinstance((trailer or {}).get("/Encrypt"), (tuple, dict))
+    images = len(re.findall(rb"/Subtype\s*/Image\b", raw))
+    issues = []
+    attempts = []
+    text = ""
+    engine = "none"
+    base = {}
+    best_fallback = None
+
+    def consider(out, name):
+        nonlocal text, engine, best_fallback
+        if clean(out):
+            text, engine = out, name
+            return True
+        readable, lost = BAD_GLYPH.subn("", out)
+        count = sum(c.isalnum() for c in readable)
+        if count >= MIN_READABLE and lost * 10 < count + lost:
+            score = (count, -lost)
+            if best_fallback is None or score > best_fallback[0]:
+                best_fallback = score, name, UNSAFE_CONTROL.sub("", out)
+        return False
+
+    if b"%%EOF" not in raw[-2048:] or b"%PDF-" not in raw[:1024]:
+        issues.append("truncated_pdf")
+    else:
+        # Prefer a clean deterministic extraction. Optional readers repair unsupported layouts.
+        try:
+            base = parse_pdf(raw, path, True, trailer)
+            attempts.append("stdlib")
+            if base["text"] and not {"missing_cmap", "unsupported_cmap"}.intersection(
+                base["issues"]
+            ):
+                consider(base["text"], "stdlib")
+        except Exception as exc:
+            issues.append("stdlib:" + type(exc).__name__)
+        incomplete = bool(
+            {"missing_cmap", "unsupported_cmap", "unsupported_page_stream"}.intersection(
+                base.get("issues", [])
+            )
+        )
+        if (not text or incomplete) and not stdlib_only:
+            # A clean prefix is a fallback, not proof of a complete decode.
+            partial = (text, engine)
+            text = ""
+            for name, script in PDF_BACKENDS.items():
+                cmd = ["pdftotext", "-enc", "UTF-8", str(path), "-"]
+                if script:
+                    cmd = [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        "-c",
+                        "import sys\np=sys.argv[1]\n"
+                        + script
+                        + "\nsys.stdout.buffer.write('\\f'.join(pages).encode())",
+                        str(path),
+                    ]
+                attempts.append(name)
+                try:
+                    out = subprocess.run(
+                        cmd, capture_output=True, check=True, timeout=30
+                    ).stdout.decode("utf8", errors="replace")
+                    if incomplete and clean(out) and sum(c.isalnum() for c in out) < MIN_READABLE:
+                        continue
+                    if consider(out, name):
+                        break
+                except (subprocess.SubprocessError, OSError):
+                    pass
+            if (
+                not text
+                and partial[0]
+                and (
+                    not best_fallback
+                    or best_fallback[0][0] <= sum(c.isalnum() for c in partial[0])
+                )
+            ):
+                text, engine = partial
+        issues.extend(base.get("issues", []))
+    status = "ok"
+    if not text and best_fallback:
+        _, engine, text = best_fallback
+        issues.append("partial_glyph_loss")
+    elif not text and (locked or "truncated_pdf" in issues or not images):
+        status = "corrupt_or_encrypted"
+    elif images and sum(c.isalnum() for c in text) < min(MIN_READABLE, max(8, images * 3)):
+        status = "unextractable_scan_layer"
+    # Stream exporters terminate pages. Page-list backends only join them.
+    if engine in ("pdftotext", "pdfminer"):
+        text = text.rstrip("\r\n \t")
+        n = text.count("\f") + 1
+        real_blank = n in base.get("empty_pages", []) and n == base["text"].count("\f") + 1
+        if not real_blank:
+            text = text.removesuffix("\f")
+    pages = (
+        [(i, p.splitlines()) for i, p in enumerate(text.split("\f"), 1)] if status == "ok" else []
+    )
+    meta = base.get("metadata") or {}
+
+    if status == "ok" and any(not any(s.strip() for s in ls) for _, ls in pages):
+        issues.append("empty_pdf_page")
+    return dict(
+        pages=pages,
+        metadata=meta,
+        status=status,
+        extractor=engine,
+        issues=issues,
+        encrypted=locked,
+        attempts=attempts,
+        two_column_pages=base.get("two_column_pages") or [],
+        annotations=base.get("annotations") or [],
+    )
+
+
+@contextmanager
+def office(path):
+    import zipfile
+    with zipfile.ZipFile(path) as archive:
+        for entry in archive.infolist():
+            require(entry.file_size <= 500 * entry.compress_size, "office compression ratio")
+        yield archive
+
+
+def xlsx(path):
+    import xml.etree.ElementTree as ET
+    def xml(k):
+        return ET.fromstring(z.read(k))
+
+    def content(x):
+        return "".join(t.text or "" for t in x.iterfind(".//{*}t"))
+
+    with office(path) as z:
+        shared = (
+            [content(x) for x in xml("xl/sharedStrings.xml")]
+            if "xl/sharedStrings.xml" in z.namelist()
+            else []
+        )
+        dates = set()
+        if "xl/styles.xml" in z.namelist():
+            styles = xml("xl/styles.xml")
+            custom = {
+                x.get("numFmtId"): re.sub(r'\[[^]]*\]|"[^"]*"|\\.', "", x.get("formatCode") or "")
+                for x in styles.findall(".//{*}numFmt")
+            }
+            for i, x in enumerate(styles.findall("{*}cellXfs/{*}xf")):
+                f = x.get("numFmtId") or "0"
+                if int(f) in [*range(14, 23), 45, 46, 47] or re.search(
+                    "[ymdhs]", custom.get(f) or "", re.I
+                ):
+                    dates.add(i)
+        for k in sorted(z.namelist()):
+            if not re.match(r"xl/worksheets/[^/]+\.xml$", k):
+                continue
+            rows = []
+            for r in xml(k).iterfind(".//{*}row"):
+                row = []
+                for c in r.findall("{*}c"):
+                    col = 0
+                    for a in re.findall("[A-Z]", c.get("r") or ""):
+                        col = 26 * col + ord(a) - 64
+                    row += [""] * (min(16384, col) - 1 - len(row))
+                    v = c.findtext("{*}v") or ""
+                    t = c.get("t") or "n"
+                    if t == "inlineStr":
+                        v = content(c)
+                    elif t == "s" and v:
+                        v = shared[int(v)]
+                    elif (
+                        t == "n"
+                        and v
+                        and not re.fullmatch(r"[12]\d{3}", v)
+                        and int(c.get("s") or 0) in dates
+                    ):
+                        v = (
+                            (datetime.datetime(1899, 12, 30) + datetime.timedelta(days=float(v)))
+                            .isoformat()
+                            .removesuffix("T00:00:00")
+                        )
+                    row.append(v)
+                rows.append(row)
+            yield Path(k).stem, rows
+
+
+def bib_entries(text, issues):
+    macros = {}
+    pat = re.compile(r"(?im)(?:^[ \t]*|(?<=[})])[ \t]*)@([\w-]+)\s*([({])")
+    spaces = re.compile(r"\s*")
+    sep = re.compile(r"[\s,]*")
+    assignment = re.compile(r"([A-Za-z0-9_.:/-]+)\s*=\s*")
+    token = re.compile(r"[^,\s#})]+")
+    markers = iter(pat.finditer(text))
+    m = next(markers, None)
+    while m:
+        start, kind, close = m.end(), m[1].lower(), "}" if m[2] == "{" else ")"
+        m = next(markers, None)
+        stop = m.start() if m else len(text)
+        if kind in ("preamble", "comment"):
+            continue
+        pos = spaces.match(text, start, stop).end()
+        try:
+            rec = {"type": kind}
+            if kind != "string":
+                comma = text.index(",", pos, stop)
+                rec["bibkey"] = text[pos:comma]
+                pos = comma + 1
+            while True:
+                pos = sep.match(text, pos, stop).end()
+                if pos < stop and text[pos] == close:
+                    break
+                key = assignment.match(text, pos, stop)
+                field = key[1].lower()
+                pos = key.end()
+                parts = []
+                while True:
+                    pos = spaces.match(text, pos, stop).end()
+                    require(pos < stop, "missing field")
+                    if text[pos] in '{"':
+                        end = "}" if text[pos] == "{" else '"'
+                        depth = 0
+                        j = pos + 1
+                        while j < stop:
+                            c = text[j]
+                            if c == "\\":
+                                j += 2
+                                continue
+                            if depth == 0 and c == end:
+                                break
+                            depth += (c == "{") - (c == "}")
+                            j += 1
+                        require(j < stop, "unterminated")
+                        parts.append(text[pos + 1:j])
+                        pos = j + 1
+                    else:
+                        bare = token.match(text, pos, stop)[0]
+                        parts.append(macros.get(bare.lower(), bare))
+                        pos += len(bare)
+                    pos = spaces.match(text, pos, stop).end()
+                    if pos >= stop or text[pos] != "#":
+                        break
+                    pos += 1
+                rec[field] = "".join(parts)
+            if kind == "string":
+                macros.update({k: v for k, v in rec.items() if k != "type"})
+                continue
+            if "file" in rec:
+                rec["file_paths"] = [
+                    s.strip().strip(":").removesuffix(":PDF") for s in rec["file"].split(";")
+                ]
+            yield rec
+        except (ValueError, TypeError, IndexError, AttributeError):
+            issues.append("bib_entry_malformed")
+            yield {"_corrupt": text[start:stop].strip()}
+
+
+def ris_entries(text):
+    rec = {}
+    last = ""
+    for line in text.splitlines() + ["ER  -"]:
+        m = re.match(r"^([A-Z0-9]{2})\s*-\s*(.*)", line)
+        if not m:
+            if last:
+                rec[last][-1] += "\n" + line
+            continue
+        if m[1] in ("TY", "ER") and rec:
+            yield rec
+            rec = {}
+            last = ""
+        if m[1] != "ER":
+            last = m[1]
+            rec.setdefault(last, []).append(m[2])
+
+
+def sqltables(p):
+    import sqlite3
+    url = readable(p).as_uri() + "?mode=ro"
+    try:
+        db = sqlite3.connect(url + "&immutable=1", uri=True)
+    except sqlite3.Error:
+        db = sqlite3.connect(url, uri=True)
+    try:
+        for (name,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ):
+            q = '"' + name.replace('"', '""') + '"'
+            yield (
+                name,
+                [[c[1] for c in db.execute("PRAGMA table_info(" + q + ")")]]
+                + [
+                    ["" if v is None else str(v) for v in r]
+                    for r in db.execute("SELECT * FROM " + q)
+                ],
+            )
+    finally:
+        db.close()
+
+
+def chunks(a, pages, ext):
+    rows = list(line_chunks(a, pages, ext))
+    yield from rows
+    if ext in DOCS:
+        yield from same_page_chunks(rows)
+
+
+def line_chunks(a, pages, ext):
+    refs = abstract = False
+    sec = "Title"
+    for page, ls in pages:
+        n = 0
+        while n < len(ls):
+            start = n + 1
+            line = ls[n].strip()
+            title = re.sub(r"^\\(?:sub)*section\*?\{(.*)\}$", r"\1", line.strip("# "))
+            code = line.startswith(("```", "~~~"))
+            n += 1
+            if ext in (".json", ".yaml", ".yml"):
+                n = len(ls)
+            elif not line:
+                continue
+            elif code:
+                while n < len(ls):
+                    n += 1
+                    if ls[n - 1].strip().startswith(line[:3]):
+                        break
+            elif line.count("|") >= 2 or (
+                n < len(ls) and "|" in line and re.fullmatch(r"[ |:-]+", ls[n])
+            ):
+                while n < len(ls) and "|" in ls[n]:
+                    n += 1
+            else:
+                if re.fullmatch(
+                    r"[\d. ]*(references|bibliography|works cited|参考文献)[:：]?",
+                    title,
+                    re.I,
+                ):
+                    refs = True
+                    sec = "References"
+                elif BODY_HEADING.fullmatch(title) and not (
+                    abstract and ABSTRACT_LABEL.match(title)
+                ):
+                    if not refs or (
+                        re.search(
+                            r"Appendix|Supplement|Tables|Figures|Extended Data|附录|补充材料",
+                            title,
+                            re.I,
+                        )
+                        and leaves_references(title, line)
+                    ):
+                        refs = abstract = False
+                        sec = title
+                elif not refs and re.fullmatch(
+                    "Abstract|摘要|Statistics|Ethics|Data Availability|Materials and Methods",
+                    title,
+                    re.I,
+                ):
+                    sec = title
+                    abstract = title.lower() in ("abstract", "摘要")
+                elif not refs and line.startswith("#"):
+                    sec = title
+            short = re.sub(r"[^\w.-]", "_", sec)[:28]
+            yield dict(
+                asset_id=a,
+                page=page,
+                section=sec,
+                start=start,
+                end=n,
+                code=code,
+                in_references=refs,
+                anchor=f"[{a}:{short}:p{page}:l{start}-l{n}]",
+                text="\n".join(ls[start - 1 : n]),
+            )
+
+
+def same_page_chunks(rows):
+    """Keep original line numbers, including soft wraps, for review and replay."""
+    window = []
+    for row in rows:
+        line = row["text"].strip()
+        if (
+            row["in_references"]
+            or row["code"]
+            or row["start"] != row["end"]
+            or line.startswith(("#", "\\section", "\\subsection"))
+            or line == row["section"]
+            or "|" in line
+        ):
+            window.clear()
+            continue
+        if window:
+            prev = window[-1]
+            if (
+                prev["page"] != row["page"]
+                or prev["section"] != row["section"]
+                or prev["end"] + 1 != row["start"]
+            ):
+                window.clear()
+        window.append(row)
+        window = window[-3:]
+        for size in range(2, len(window) + 1):
+            first = window[-size]
+            yield dict(
+                first,
+                same_page=True,
+                end=row["end"],
+                last_line=row["anchor"],
+                anchor=first["anchor"].rsplit("-l", 1)[0] + f"-l{row['end']}]",
+                text="\n".join(r["text"] for r in window[-size:]),
+            )
+
+
+def cross_page_chunks(rows):
+    for x, y in zip(rows, rows[1:]):
+        if x.get("same_page") or y.get("same_page"):
+            continue
+        if y["page"] == x["page"] + 1 and not any(
+            z["in_references"] or z["code"] for z in [x, y]
+        ):
+            yield dict(
+                x,
+                text=x["text"] + "\n" + y["text"],
+                cross_page=True,
+                anchor=x["anchor"].split(":l")[0]
+                + f"-p{y['page']}:cross_page:l{x['start']}-l{y['end']}]",
+            )
+
+
+def md_tables(rows):
+    for x in rows:
+        t = x["text"].splitlines()
+        if (
+            not (x["code"] or x["in_references"] or x.get("cross_page"))
+            and len(t) > 1
+            and "|" in t[0]
+            and re.fullmatch("[| :\t-]+", t[1])
+        ):
+            yield [[v.strip() for v in l.strip("| ").split("|")] for l in t[:1] + t[2:]]
+
+
+def date_value(v):
+    if isinstance(v, dict):
+        parts = as_list(v.get("date-parts"))
+        if parts:
+            return "-".join(str(n).zfill(2) for n in as_list(parts[0]))
+        v = v.get("date-time") or v.get("date")
+    return scalar(v).replace("/", "-").rstrip("-")
+
+
+def record(raw):
+    d = {k.lower().replace("-", "_"): v for k, v in raw.items()}
+
+    def get(*keys):
+        return next(
+            (d[k] for k in keys if d.get(k) is not None and d[k] != "" and d[k] != []),
+            "",
+        )
+
+    def val(*keys):
+        return scalar(get(*keys))
+
+    authors = get("authors", "author", "au", "a1", "authorstring", "authorships") or as_dict(
+        d.get("authorlist")
+    ).get("author")
+    names = []
+    for a in many(authors):
+        if isinstance(a, dict):
+            a = as_dict(a.get("author")) or a
+            name = (
+                a.get("display_name")
+                or a.get("fullName")
+                or a.get("name")
+                or ", ".join(
+                    filter(
+                        None,
+                        [
+                            a.get("family") or a.get("lastName"),
+                            a.get("given") or a.get("firstName"),
+                        ],
+                    )
+                )
+            )
+            if name:
+                names.append(str(name))
+        else:
+            names.extend(
+                re.split(r"\s+and\s+|;\s*|,\s*(?=[^,]+ [A-Z]{1,3}(?:,|$))", latex(scalar(a)))
+            )
+    title = latex(val("title", "ti", "t1", "display_name", "标题", "题名"))
+    abstract = val("abstract", "abstracttext", "ab", "n2", "摘要")
+    for key, src in [("title", title), ("abstract", abstract)]:
+        if "\n" in src:
+            cleaned = "\n".join(
+                c["text"]
+                for c in chunks("x", [(1, src.splitlines())], "")
+                if not c["in_references"]
+            )
+            if key == "title":
+                title = cleaned
+            else:
+                abstract = cleaned
+    ids = as_dict(d.get("ids"))
+    return dict(
+        title=title,
+        authors=names,
+        abstract=abstract,
+        doi=val("doi", "do", "doi_norm") or scalar(ids.get("doi")),
+        arxiv_id=val("arxiv", "arxiv_id", "eprint", "arxiv_base_id"),
+        pmid=val("pmid")
+        or scalar(ids.get("pmid"))
+        or (val("id") if val("source") == "MED" else ""),
+        pmcid=val("pmcid") or scalar(ids.get("pmcid")),
+        journal=val("container_title", "journal", "journaltitle", "jo", "jf", "t2", "期刊"),
+        published_date=date_value(
+            get(
+                "published_date",
+                "firstpublicationdate",
+                "published_online",
+                "published_print",
+                "published",
+                "issued",
+                "publication_date",
+                "da",
+                "y1",
+                "date",
+                "py",
+                "出版日期",
+            )
+        ),
+        indexed_date=date_value(
+            get(
+                "indexed_date",
+                "firstindexdate",
+                "indexed",
+                "imported_at",
+                "import_date",
+                "date_added",
+                "local_import_time",
+                "indexed_at",
+                "入库日期",
+            )
+        ),
+        year=val("year", "pubyear", "py", "publication_year"),
+        type=val("type", "ty", "version_state"),
+        related_dois=related_dois(get("relation")),
+        is_erratum=is_correction(val("type", "ty", "version_state"), title),
+        version=val("version", "m1", "arxiv_version"),
+        keywords=many(get("keywords", "kw", "keywordlist")),
+        citation_count=get(
+            "citedbycount", "cited_by_count", "is_referenced_by_count", "citation_count"
+        ),
+        raw=raw,
+    )
+
+
+def parse_xml(text):
+    import xml.etree.ElementTree as ET
+    require(not re.search(r"<!ENTITY", text, re.I), "unsafe xml")
+    root = ET.fromstring(text)
+    for e in root.iter():
+        e.tag = e.tag.split("}")[-1]
+    return root
+
+
+def content(e):
+    return "" if e is None else "".join(e.itertext()).strip()
+
+
+def parse_europepmc_xml(root):
+    for n in root.iter("result"):
+        yield {e.tag: content(e) for e in n}
+
+
+def parse_publisher_xml(root):
+    refs = []
+    for parent in root.iter():
+        for child in list(parent):
+            if child.tag.lower() in ("ref-list", "referencelist"):
+                refs.append(content(child))
+                parent.remove(child)
+    meta = {e.get("pub-id-type", "id"): content(e) for e in root.iter("article-id")}
+    for node in root.findall(".//ArticleIdList/ArticleId"):
+        key = node.get("IdType", "").lower()
+        if key in ("pubmed", "pmc", "doi"):
+            meta[{"pubmed": "pmid", "pmc": "pmcid"}.get(key, key)] = content(node)
+    pmid = content(root.find(".//PMID"))
+    if pmid:
+        meta["pmid"] = pmid
+    meta.update(
+        title=content(root.find(".//article-title")) or content(root.find(".//ArticleTitle")),
+        authors=[
+            content(e)
+            for e in root.findall(".//contrib//surname") + root.findall(".//Author/LastName")
+        ],
+        abstract=content(root.find(".//abstract")) or content(root.find(".//Abstract")),
+        year=content(root.find(".//pub-date/year")) or content(root.find(".//PubDate/Year")),
+    )
+    body = "\n".join(
+        content(e)
+        for e in root.iter()
+        if e.tag in ("article-title", "title", "p", "ArticleTitle", "AbstractText")
+    )
+    return meta, (body or content(root)) + ("\nReferences\n" + "\n".join(refs) if refs else "")
+
+
+def parse_html_doc(text):
+    from html.parser import HTMLParser
+
+    class HTML(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.buf = []
+            self.hidden = False
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style"):
+                self.hidden = True
+            if tag in ("p", "h1", "h2", "h3", "li", "br", "div", "tr"):
+                self.buf.append("\n")
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style"):
+                self.hidden = False
+
+        def handle_data(self, data):
+            if not self.hidden:
+                self.buf.append(data)
+
+
+    class Doc(HTML):
+        def handle_starttag(self, tag, attrs):
+            super().handle_starttag(tag, attrs)
+            a = dict(attrs)
+            k = (a.get("name") or "").lower()
+            if k.startswith("citation_"):
+                meta[k[9:]].append(a.get("content") or "")
+            if tag.startswith("h") and tag[1:].isdigit():
+                self.buf.append("\n")
+
+        def handle_endtag(self, tag):
+            super().handle_endtag(tag)
+            if tag in ("p", "div", "li", "br") or tag.startswith("h"):
+                self.buf.append("\n")
+
+    meta = defaultdict(list)
+    doc = Doc()
+    doc.feed(text)
+    return dict(meta), "".join(doc.buf)
+
+
+PDF_REF = REF
 REF = r"reference_set|gold_refs?|known_relevant|benchmark_refs?|expert_list|review_refs?|known_set|gold_standard|参考集"
 REFROLE = "reference_set_source"
 HIT = "search_result_batch"
 DOC = "retained_reference_graph_or_doc"
 STATE = "incremental_import_state"
-
-
-def scan(i, exclude):
-    def visit(p):
-        for f in sorted(p.iterdir()):
-            rel = f.relative_to(i).as_posix()
-            if rel in exclude:
-                continue
-            if f.is_symlink():
-                try:
-                    escapes = not f.resolve().is_relative_to(i)
-                except (OSError, RuntimeError):
-                    escapes = True
-                yield (
-                    rel,
-                    dict(
-                        issue="skipped_symlink",
-                        symlink_escapes_root=escapes,
-                    ),
-                )
-            elif f.is_dir():
-                if f.stat().st_mode & 0o444 and os.access(f, os.R_OK | os.X_OK):
-                    yield from visit(f)
-                else:
-                    yield rel, dict(issue="directory_unreadable")
-            else:
-                try:
-                    result = dict(sha256=sha(f))
-                except (OSError, ValueError):
-                    result = dict(issue="file_unreadable")
-                yield rel, result
-
-    return dict(visit(i))
 
 
 def iteration(v):
@@ -666,9 +1741,10 @@ def build(a):
             if role in (HIT, REFROLE):
                 emit({}, role, base, True)
     write(w / "snapshot_manifest.json", manifest)
-    write_lines(w / "corpus_chunks.jsonl", blocks)
+    cp = chunks_path(w, write_mode=True)
+    write_lines(cp, blocks)
     write(w / "tables_index.json", inv["tables"])
-    inv["chunks_sha256"] = sha(w / "corpus_chunks.jsonl")
+    inv["chunks_sha256"] = sha(cp)
     inv["manifest_sha256"] = digest(manifest)
     write(w / "coverage_inventory.json", inv)
     summary = {k: len(v) for k, v in inv.items() if isinstance(v, list)}
@@ -680,15 +1756,15 @@ def build(a):
             + "\n".join(f"{r['asset_id']} {r['role']} {r['relpath']}" for r in inv["assets"])
         )[:1450],
     )
-    trace(w, "coverage_inventory", manifest, inv)
+    trace(w, "coverage_inventory", manifest, inv, roots=inv)
+    schema, _ = contract(case)
     write(
         o / "result.json",
-        dict(
-            case_id=case["case_id"],
-            status="partial",
-            sources=inv["assets"],
-            uncertainty=inv["issues"] + ["coverage pending"],
-            change_records=["inventory complete"],
+        early_partial_result(
+            case["case_id"],
+            schema,
+            inv["assets"],
+            inv["issues"] + ["coverage pending"],
         ),
     )
     print(dump(summary))

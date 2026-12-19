@@ -1,4 +1,5 @@
 from common import *
+from harness_core.bounded_io import decode_cursor, encode_cursor
 
 
 def main():
@@ -19,7 +20,8 @@ def main():
     for k in ("doc", "record", "search", "regex"):
         g.add_argument("--" + k)
     p.add_argument("--include-references", action="store_true")
-    for k, d in [("limit", 20), ("max-chars", 6000), ("offset", 0)]:
+    p.add_argument("--cursor", default="")
+    for k, d in [("limit", 20), ("max-chars", HARD_MAX_CHARS), ("offset", 0)]:
         p.add_argument("--" + k, type=int, default=d)
     a = p.parse_args()
     inv = inventory(a.work)
@@ -39,8 +41,9 @@ def main():
         ]
     else:
         rows = inv[scope]
-    start = max(a.offset, 0)
-    cap = min(6000, max(1, a.max_chars))
+    cur_off = decode_cursor(a.cursor) if a.cursor else None
+    start = cur_off if cur_off is not None else max(a.offset, 0)
+    cap = min(HARD_MAX_CHARS, max(1, a.max_chars))
     output = [
         dump(
             dict(
@@ -52,11 +55,13 @@ def main():
         )
     ]
     for idx, r in enumerate(rows[start : start + max(1, min(50, a.limit))], start):
-        room = cap - len("\n".join(output)) - 40
+        room = cap - len("\n".join(output)) - 56
         if room < 80:
             break
         output.append(dump(r)[: min(1200, room)])
-    output.append("--offset " + str(start + len(output) - 1))
+    next_off = start + len(output) - 1
+    tail = f"--offset {next_off} --cursor {encode_cursor(next_off)}" if next_off < len(rows) else f"--offset {next_off}"
+    output.append(tail)
     out = "\n".join(output)[:cap]
     trace(a.work, "inspect", scope, out)
     print(out, end="")

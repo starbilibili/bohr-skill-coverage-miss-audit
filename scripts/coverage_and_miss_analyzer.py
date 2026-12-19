@@ -1,5 +1,7 @@
-from query_and_iteration_auditor import *
-from coverage_corpus_inventory import scan
+from common import *
+
+if __name__ != "__main__" or "--rollback-verify" not in sys.argv:
+    from query_and_iteration_auditor import *
 
 
 # BEGIN PORTABLE
@@ -7,10 +9,13 @@ def rate(n, d):
     return float(Decimal(n) / Decimal(d)) if d else None
 
 
+CJK_RX = re.compile("[一-鿿]")
+
+
 def present(term, s):
     key = norm(term)
     return bool(
-        key and (key in s if re.search("[一-鿿]", key) else " " + key + " " in " " + s + " ")
+        key and (key in s if CJK_RX.search(key) else " " + key + " " in " " + s + " ")
     )
 
 
@@ -42,7 +47,88 @@ def fieldset(q):
     }
 
 
-def check_query(r, q, tree, hits, faults):
+def _date_outside(d_raw, start, end):
+    d = txt(d_raw)[:10]
+    if not d:
+        return False
+    lo = hi = d
+    if len(d) == 4:
+        lo, hi = d + "-01-01", d + "-12-31"
+    elif len(d) == 7:
+        lo = d + "-01"
+        try:
+            first = datetime.date.fromisoformat(lo)
+        except ValueError:
+            return True
+        if first.month == 12:
+            hi = d + "-31"
+        else:
+            hi = (first.replace(month=first.month + 1) - datetime.timedelta(days=1)).isoformat()
+    return lo < start or hi > end
+
+
+def variant_present(term, s):
+    key = norm(term)
+    if not key:
+        return False
+    forms = {key, key.replace(" ", "")}
+    for t in tuple(forms):
+        if t.endswith("ies"):
+            forms.add(t[:-3] + "y")
+        if t.endswith("s"):
+            forms.add(t[:-1])
+            if t.endswith(("ches", "shes", "xes", "zes", "sses")):
+                forms.add(t[:-2])
+        else:
+            forms.add(t + "s")
+            if t.endswith("y"):
+                forms.add(t[:-1] + "ies")
+            if t.endswith(("ch", "sh", "x", "z")):
+                forms.add(t + "es")
+    if any(present(t, s) for t in forms):
+        return True
+    # Hyphenated compounds normalize to adjacent tokens ("off target").
+    words = s.split()
+    return any(left + right in forms for left, right in zip(words, words[1:]))
+
+
+def query_batches(queries):
+    batches = defaultdict(list)
+    for q in queries:
+        for db in set(map(str.lower, q["source_dbs"])):
+            batches[q["iteration_id"], db].append(q["query_id"])
+    return batches
+
+
+def bound_queries(x, batches):
+    ids = batches.get((x["iteration_id"], x["source_db"]), [])
+    key = x.get("query_id")
+    return ids if not key else [key] if key in ids else []
+
+
+class HitIndex:
+    def __init__(self, hits, batches):
+        self.hits = hits
+        self.counts = defaultdict(Counter)
+        self.index = defaultdict(list)
+        self.frequency = title_frequency(hits)
+        for i, x in enumerate(hits):
+            for qid in bound_queries(x, batches):
+                self.counts[qid][x["source_db"]] += 1
+                for key in self.keys(x):
+                    self.index[qid, key].append(i)
+
+    def keys(self, r):
+        yield from identity_keys(r)
+        for t in title_prefix(r, self.frequency, 15):
+            yield "title", t
+
+    def lookup(self, qid, r):
+        ids = {i for k in self.keys(r) for i in self.index.get((qid, k), ())}
+        return self.counts[qid], [self.hits[i] for i in sorted(ids)]
+
+
+def check_query(r, q, tree, hits, faults, all_queries=None):
     fields = fieldset(q)
     i = q["iteration_id"]
     scope = {
@@ -51,36 +137,32 @@ def check_query(r, q, tree, hits, faults):
     narrow = " ".join(scope[k] for k in sorted(fields))
     broad = " ".join(scope.values())
     positive = evaluate(tree, broad, True)
+    broad_match = evaluate(tree, broad)
+    narrow_match = evaluate(tree, narrow)
     missing = [g for g in q["concept_groups"] if not any(present(t, broad) for t in g)]
 
-    def excluded(node):
+    def excluded(node, negated=False):
         if node[0] == "TERM":
-            return []
+            return [node[1]] if negated and present(node[1], broad) else []
         if node[0] == "NOT":
-            return (
-                [node[1][1] if node[1][0] == "TERM" else dump(node[1])]
-                if evaluate(node[1], broad)
-                else []
-            )
-        return excluded(node[1]) + excluded(node[2])
+            return excluded(node[1], not negated) if evaluate(node[1], broad) != negated else []
+        if negated and not evaluate(node, broad):
+            return []
+        return excluded(node[1], negated) + excluded(node[2], negated)
 
     negative = [t for t in q["exclusion_terms"] if present(t, broad)]
-    if not evaluate(tree, broad):
+    if not broad_match:
         negative = sorted(set(negative + excluded(tree)))
     start, end = bounds(q)
     d = r["published_date"][:10]
-    outside = bool(d and (d < start[: len(d)] or d > end[: len(d)]))
+    indexed = (r.get("indexed_date") or "")[:10]
+    outside = any(_date_outside(date, start, end) for date in (d, indexed))
     dbs = [x.lower() for x in q["source_dbs"]]
-    batch = [
-        x
-        for x in hits
-        if x["iteration_id"] == i
-        and x["source_db"] in dbs
-        and x.get("query_id", q["query_id"]) == q["query_id"]
-    ]
+    if not isinstance(hits, HitIndex):
+        hits = HitIndex(hits, query_batches([q]))
+    counts, batch = hits.lookup(q["query_id"], r)
     near = [
-        x
-        for x in batch
+        x for x in batch
         if similarities(x, r) >= 0.85 or any(x[k] == r[k] for k in shared_keys(x, r))
     ]
     broken = [
@@ -110,32 +192,38 @@ def check_query(r, q, tree, hits, faults):
         query_anchor=q["anchor"],
         query_quote=q["quote"],
         published_date=d,
+        indexed_date=indexed,
         actual_title=r["title"],
         missing_groups=missing,
         excluded_terms=negative,
-        narrow_match=evaluate(tree, narrow),
-        broad_match=evaluate(tree, broad),
+        narrow_match=narrow_match,
+        broad_match=broad_match,
         term_locations={
             t: [k for k, s in scope.items() if present(t, s)]
             for g in q["concept_groups"]
             for t in g
         },
-        offline_record_counts=dict(Counter(x["source_db"] for x in batch)),
+        offline_record_counts=dict(counts),
         faults=broken,
     )
     if outside and positive:
         k = 2
-    elif positive and (negative or not evaluate(tree, broad)):
+    elif positive and (negative or not broad_match):
         k = 5
-    elif positive and not evaluate(tree, narrow):
+    elif positive and not narrow_match:
         k = 1
-    elif missing and len(missing) < len(q["concept_groups"]) and not outside:
+    elif missing and not outside and (
+        len(missing) < len(q["concept_groups"])
+        or any(variant_present(t, broad) for group in missing for t in group)
+        or any(present(t, broad) for other in all_queries or ()
+               if other["query_id"] != q["query_id"] for group in other["concept_groups"] for t in group)
+    ):
         k = 0
     elif near or r["identifier_errors"] or not anomaly["reference"]:
         k = 4
     elif broken:
         k = 6
-    elif positive and batch and (d or not any(q["date_window"].values())):
+    elif positive and counts and (d or not any(q["date_window"].values())):
         k = 3
     else:
         k = 7
@@ -165,15 +253,81 @@ def check_query(r, q, tree, hits, faults):
     )
 
 
-def diagnose_miss(r, queries, trees, hits, faults):
-    rows = [check_query(r, q, trees[q["query_id"]], hits, faults) for q in queries]
-    priority = [RULES["miss_categories"][i] for i in [4, 6, 3, 1, 2, 5, 0, 7]]
+def diagnose_miss(r, queries, trees, hits, faults, all_queries=None):
+    rows = [check_query(r, q, trees[q["query_id"]], hits, faults, all_queries) for q in queries]
+    priority = [RULES["miss_categories"][i] for i in [4, 6, 2, 5, 1, 3, 0, 7]]
     best = min(rows, key=lambda x: priority.index(x["miss_category"]))
     return dict(best, query_checks=rows)
 
 
+def bit_ids(mask, ids):
+    result = []
+    while mask:
+        bit = mask & -mask
+        result.append(ids[bit.bit_length() - 1])
+        mask ^= bit
+    return result
+
+
+def contributions(masks, ids):
+    seen = shared = 0
+    for mask in masks.values():
+        shared |= seen & mask
+        seen |= mask
+    rows = {}
+    for key, mask in masks.items():
+        unique = mask & ~shared
+        supersets = sorted(k for k, other in masks.items()
+                           if k != key and mask & other == mask)
+        rows[key] = dict(
+            covered_ref_ids=bit_ids(mask, ids), covered_count=mask.bit_count(),
+            unique_only_ref_ids=bit_ids(unique, ids), unique_only_count=unique.bit_count(),
+            subsumed_by=supersets, redundant=not unique,
+        )
+    return rows
+
+
+def coverage_masks(order, qs, by, ids):
+    bits = {rid: 1 << pos for pos, rid in enumerate(ids)}
+    dbs = {db.lower(): 0 for q in qs for db in q["source_dbs"]}
+    queries = {q["query_id"]: 0 for q in qs}
+    rounds = dict.fromkeys(order, 0)
+    for it, records in by.items():
+        for rid, links in records.items():
+            bit = bits[rid]
+            rounds[it] |= bit
+            for link in links:
+                dbs[link["source_db"]] |= bit
+                for qid in link["query_ids"]:
+                    queries[qid] |= bit
+    per_db = contributions(dbs, ids)
+    per_query = contributions(queries, ids)
+    summary = dict(
+        by_db=per_db, by_query=per_query,
+        redundant_dbs=sorted(k for k, row in per_db.items() if row["redundant"]),
+        redundant_queries=sorted(k for k, row in per_query.items() if row["redundant"]),
+    )
+    extra = {q["query_id"]: queries[q["query_id"]] for q in qs if q["iteration_id"] != order[0]}
+    target = 0
+    for mask in extra.values():
+        target |= mask & ~rounds[order[0]]
+    selected = []
+    remaining = target
+    while remaining:
+        # Plan order is the deterministic tie breaker for equal marginal gains.
+        best = max(extra, key=lambda key: (extra[key] & remaining).bit_count())
+        selected.append(best)
+        remaining &= ~extra.pop(best)
+    cover = dict(
+        method="greedy_set_cover", np_hard_approximation=True,
+        target_ref_ids=bit_ids(target, ids), selected_queries=selected,
+        redundant_queries=sorted(extra),
+    )
+    return rounds, summary, cover
+
+
 def evaluate_iterations(order, queries, by_round, ids):
-    seen = set()
+    seen = 0
     rows = []
     prior = []
     for j, it in enumerate(order):
@@ -188,10 +342,10 @@ def evaluate_iterations(order, queries, by_round, ids):
             )
             for q in qs
         )
-        h = set(by_round[it])
-        added = h - seen
-        n = len(added)
-        before = len(ids - seen)
+        h = by_round[it]
+        added = h & ~seen
+        n = added.bit_count()
+        before = len(ids) - seen.bit_count()
         rows.append(
             dict(
                 iteration_id=it,
@@ -199,12 +353,12 @@ def evaluate_iterations(order, queries, by_round, ids):
                 query_field=[q["target_fields"] for q in qs],
                 date_window=[q["date_window"] for q in qs],
                 source_db=[q["source_dbs"] for q in qs],
-                before_hits_count=len(seen),
-                after_hits_count=len(seen | h),
-                hit_ref_ids=sorted(h),
-                added_unique_ref_ids=sorted(added),
+                before_hits_count=seen.bit_count(),
+                after_hits_count=(seen | h).bit_count(),
+                hit_ref_ids=bit_ids(h, ids),
+                added_unique_ref_ids=bit_ids(added, ids),
                 added_unique_hits_count=n,
-                duplicate_only_hits_count=len(h & seen),
+                duplicate_only_hits_count=(h & seen).bit_count(),
                 missed_before_count=before,
                 missed_after_count=before - n,
                 marginal_gain_rate=rate(n, before) or 0.0,
@@ -224,18 +378,18 @@ def evaluate_iterations(order, queries, by_round, ids):
     return rows
 
 
-def compute(s):
+def compute(s, verified_frozen=None):
     s = strip_private_raw_fields(s)
     plan = s["plan"]
     qs = plan["queries"]
     policy = plan["iteration_policy"]
     order = s["order"]
-    frozen = freeze(s["references"], plan["reference_set_source_policy"])
+    frozen = verified_frozen or freeze(s["references"], plan["reference_set_source_policy"], sanitized=True)
     require(frozen["reference_set_sha256"] == s["reference_set_sha256"], "reference mismatch")
     refs = frozen.pop("canonical_refs")
     badrefs = frozen.pop("corrupt_references")
     active = {r["canonical_ref_id"]: r for r in refs if not r["retracted_flag"]}
-    groups, bad = cluster(s["hits"], False)
+    groups, bad = cluster(s["hits"], False, sanitized=True)
     hits = [x for g in groups for x in g["members"]]
     by = {it: defaultdict(list) for it in order}
     issues = list(dict.fromkeys(frozen["issues"] + s["issues"]))
@@ -258,17 +412,20 @@ def compute(s):
             )
     tiers = RULES["matching"]["tiers"]
 
+    batches = query_batches(qs)
+    ref_index = defaultdict(set)
+    frequency = title_frequency(active.values())
+    for rid, r in active.items():
+        for key in candidate_keys(r, frequency):
+            ref_index[key].add(rid)
+    by_raw = {x["raw_id"]: x for x in hits}
+    assigned = {}
+
     def link(x, tier):
         return dict(
             search_raw_id=x["raw_id"],
             iteration_id=x["iteration_id"],
-            query_ids=[
-                q["query_id"]
-                for q in qs
-                if q["iteration_id"] == x["iteration_id"]
-                and x["source_db"] in map(str.lower, q["source_dbs"])
-                and (not x.get("query_id") or q["query_id"] == x["query_id"])
-            ],
+            query_ids=bound_queries(x, batches),
             source_db=x["source_db"],
             tier=tier,
             evidence_anchor=x["evidence_anchor"],
@@ -277,15 +434,16 @@ def compute(s):
 
     for x in hits:
         i = x["iteration_id"]
-        if i not in by or not link(x, "")["query_ids"]:
+        if i not in by or not bound_queries(x, batches):
             issues.append("unbound_search_record:" + x["raw_id"])
             continue
-        options = [(tier, k) for k, r in active.items() if (tier := match(r, x))]
+        options = [(tier, k) for k in candidates(ref_index, x, frequency) if (tier := match(active[k], x))]
         exact = [z for z in options if z[0] == tiers[0]]
         options = exact or options
         if len(options) == 1:
             tier, k = options[0]
             by[i][k].append(link(x, tier))
+            assigned[x["raw_id"]] = k
         elif options:
             issues.append("ambiguous:" + x["raw_id"])
     review = {}
@@ -299,23 +457,21 @@ def compute(s):
         old = any(k in by[i] for i in order)
         choice = item.get("decision", "confirm_hit" if rid else "review")
         if choice in ("hit", "confirm_hit", "L3_MANUAL_ADJUDICATED", "matched"):
-            x = next((x for x in hits if x["raw_id"] == rid), None)
+            x = by_raw.get(rid)
             require(
                 x and link(x, "")["query_ids"] and (match(r, x) or similarities(r, x) >= 0.8),
                 "unsupported manual hit",
             )
-            require(
-                not any(
-                    other != k and any(z["search_raw_id"] == rid for z in zs)
-                    for other, zs in by[x["iteration_id"]].items()
-                ),
-                "duplicate assignment",
-            )
+            require(assigned.get(rid, k) == k, "duplicate assignment")
+            for old_link in by[x["iteration_id"]][k]:
+                assigned.pop(old_link["search_raw_id"], None)
+            assigned[rid] = k
             by[x["iteration_id"]][k] = [link(x, tiers[2])]
             agreements.append(old)
         elif choice in ("miss", "confirm_miss", "missed"):
             for i in order:
-                by[i].pop(k, None)
+                for old_link in by[i].pop(k, []):
+                    assigned.pop(old_link["search_raw_id"], None)
             agreements.append(not old)
         else:
             require(
@@ -330,8 +486,10 @@ def compute(s):
             )
             require(item["miss_category"] in RULES["miss_categories"], "unknown category")
         r.update(evidence_anchor=item["evidence_anchor"], evidence_quote=item["evidence_quote"])
-    ids = set(active)
-    iterations = evaluate_iterations(order, qs, by, ids)
+    ids = sorted(active)
+    masks, db_summary, cover = coverage_masks(order, qs, by, ids)
+    iterations = evaluate_iterations(order, qs, masks, ids)
+    hit_index = HitIndex(hits, batches)
     matrix = []
     missed = []
     residual = []
@@ -339,7 +497,7 @@ def compute(s):
 
     def diagnose(r, i):
         m = diagnose_miss(
-            r, [q for q in qs if q["iteration_id"] == i], s["trees"], hits, s["faults"]
+            r, [q for q in qs if q["iteration_id"] == i], s["trees"], hit_index, s["faults"], qs
         )
         item = review.get(r["canonical_ref_id"], {})
         if item.get("miss_category") and i == item.get("iteration_id", order[-1]):
@@ -353,7 +511,7 @@ def compute(s):
 
     for r in refs:
         k = r["canonical_ref_id"]
-        excluded = k not in ids
+        excluded = k not in active
         first = by[order[0]].get(k, [])
         links = [z for i in order for z in by[i].get(k, [])]
         tier = min(
@@ -430,12 +588,8 @@ def compute(s):
         else 4
     )
     for g in groups:
-        raws = {x["raw_id"] for x in g["members"]}
-        g["matched_refs"] = [
-            x["canonical_ref_id"]
-            for x in matrix
-            if raws.intersection(x["matched_search_raw_ids"])
-        ]
+        g["matched_refs"] = sorted({assigned[x["raw_id"]] for x in g["members"]
+                                    if x["raw_id"] in assigned})
         g["screening_reason"] = (
             "matched independent work"
             if g["matched_refs"]
@@ -453,6 +607,8 @@ def compute(s):
         partial_required=bool(issues),
         blocking_issues=sorted(set(issues)),
         conservation_summary=summary,
+        db_coverage_summary=db_summary,
+        set_cover_analysis=cover,
         reference_coverage_matrix=matrix,
         missed_records=missed,
         residual_missed_records=residual,
@@ -468,11 +624,11 @@ def compute(s):
 # END PORTABLE
 
 
-def snapshot(w, overlay):
-    inv = inventory(w)
+def snapshot(w, overlay, inv=None, *, serialize=False):
+    inv = inv or inventory(w)
     plan = load(w / "coverage_audit_plan.json")
-    frozen = load(w / "frozen_reference_set.json")
-    rules = lock(w, plan, inv)
+    frozen = {}
+    rules = lock_with_accumulator(w, plan, inv, verified=frozen)
     require(rules == load(w / "rules_lock.json"), "rules_lock drift")
     ev = evidence(w)
     for item in overlay:
@@ -517,13 +673,21 @@ def snapshot(w, overlay):
         reference_set_sha256=frozen["reference_set_sha256"],
         overlay=overlay,
     )
-    result = compute(s)
-    return dict(s, expected_sha256=digest(result)), result
+    result = compute(s, frozen)
+    encoded = dump(result).encode()
+    snapshot_data = dict(s, expected_sha256=digest(encoded))
+    if serialize:
+        return dump(snapshot_data).encode(), encoded, snapshot_data["expected_sha256"], result["stopping_decision"]
+    return snapshot_data, result
 
 
 def repro():
+    sources = {}
+
     def section(file, start, end):
-        return (ROOT / "scripts" / file).read_text().split(start, 1)[1].split(end, 1)[0]
+        if file not in sources:
+            sources[file] = package_bytes(ROOT / "scripts" / file).decode("utf8")
+        return sources[file].split(start, 1)[1].split(end, 1)[0]
 
     return (
         '"""Recompute the local coverage ledger. Run with python3 -B -I."""\n'
@@ -574,7 +738,7 @@ def main():
     if a.rollback_verify:
         r = rollback(w, inv)
         write(w / "rollback_verification.json", r)
-        trace(w, "coverage_rollback_verify", inv["manifest_sha256"], r, **r)
+        trace(w, "coverage_rollback_verify", inv["manifest_sha256"], r, roots=inv, **r)
         print(dump(r))
         return
     overlay = load(a.review_overlay) if a.review_overlay else []
@@ -587,15 +751,12 @@ def main():
             ),
             [overlay] if overlay else [],
         )
-    s, r = snapshot(w, overlay)
-    for file, x in [
-        ("coverage_snapshot.json", s),
-        ("coverage_analysis_results.json", r),
-        ("repro_coverage_audit.py", repro()),
-    ]:
-        write(w / file, x)
-    trace(w, "coverage_miss_analysis", s, r)
-    print(s["expected_sha256"], r["stopping_decision"])
+    data, result, expected, decision = snapshot(w, overlay, inv, serialize=True)
+    write(w / "coverage_snapshot.json", data + b"\n")
+    write(w / "coverage_analysis_results.json", result + b"\n")
+    write(w / "repro_coverage_audit.py", repro())
+    trace(w, "coverage_miss_analysis", data, result, roots=inv)
+    print(expected, decision)
 
 
 if __name__ == "__main__":

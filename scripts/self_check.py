@@ -1,13 +1,13 @@
 """Offline smoke tests and packaging checks. All probes live in isolated temp dirs."""
 
 from contract_compiler import *
-import py_compile
+import py_compile, sqlite3, zipfile
 
 sys.path.insert(0, str(ROOT / "examples"))
 from run_minimal_demo import demo
 
 
-def package(ROOT):
+def package(ROOT, strict_github=False):
     root = ROOT
     paths = list(root.rglob("*"))
     require(
@@ -15,7 +15,10 @@ def package(ROOT):
         "package link/cache",
     )
     files = [p for p in paths if p.is_file()]
-    require(len(files) == 35 + int((ROOT / "GITHUB_URL.txt").is_file()), "file count")
+    for hf in ("__init__.py", "bootstrap_skeleton.py", "bounded_io.py", "common_schema.py", "error_accumulator.py", "skill_runner.py"):
+        require((ROOT / "scripts" / "harness_core" / hf).is_file(), "missing harness_core " + hf)
+    require((ROOT / "scripts" / "skill_runner.py").is_file(), "missing skill_runner.py")
+    require(len(files) == 42 + int((ROOT / "GITHUB_URL.txt").is_file()) and len(files) <= 50, "file count")
     require(sum(p.stat().st_size for p in files) <= 2000000, "package size")
     for p in files:
         require(
@@ -28,7 +31,7 @@ def package(ROOT):
         s = b.decode("utf8")
         require(
             not re.search(
-                r"/(?:Users|home)/|[C]:\\(?![snrtdwb])|(?:sk-|ghp_)[\w-]{25,}|[\w.-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+                r"/(?:Users|home|private/local)/|[C]:\\(?![snrtdwb])|(?:sk-|ghp_)[\w-]{25,}|[\w.-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [A-Z ]*PRIVATE KEY-----",
                 s,
             ),
             "sensitive " + p.name,
@@ -39,6 +42,8 @@ def package(ROOT):
         require(
             stat.S_IMODE(p.stat().st_mode) == (0o755 if p.is_dir() else 0o644), "mode " + p.name
         )
+    if strict_github:
+        require(u.is_file(), "missing GITHUB_URL.txt")
     if u.is_file():
         parts = u.read_text().splitlines()
         require(
@@ -52,8 +57,12 @@ def package(ROOT):
     skill = (root / "SKILL.md").read_text()
     require(
         skill.startswith("---\nname: search-coverage-and-miss-analysis\ndescription: ")
-        and 175 <= len(skill.splitlines()) <= 195
-        and estimate_tokens(skill) < 3000,
+        and len(skill.encode("utf-8")) <= 6800
+        and 60 <= len(skill.splitlines()) <= 200
+        and estimate_tokens(skill) < 3000
+        and "skill_runner.py" in skill
+        and "set -euo pipefail" not in skill
+        and "16384" not in skill,
         "skill budget",
     )
     require(
@@ -274,8 +283,9 @@ def probes(tmp, stdlib=True):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--stdlib-only", action="store_true")
+    a.add_argument("--strict-github", action="store_true")
     args = a.parse_args()
-    count = package(ROOT)
+    count = package(ROOT, strict_github=args.strict_github)
     with tempfile.TemporaryDirectory() as d:
         t = Path(d).resolve()
         for j, p in enumerate(ROOT.rglob("*.py")):
@@ -295,6 +305,7 @@ def main():
                 doc["status"] == "ok" and doc["role"] == "retained_reference_graph_or_doc",
                 "document misrouted",
             )
+            require(not list(w.rglob("*.jsonl")) and not list(o.rglob("*.jsonl")), "runtime jsonl forbidden")
             hashes.append(digest(load(w / "coverage_analysis_results.json")))
         require(len(set(hashes)) == 1, "mode mismatch")
         print(
