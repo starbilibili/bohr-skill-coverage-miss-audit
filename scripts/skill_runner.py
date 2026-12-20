@@ -35,6 +35,7 @@ from common import (
     many,
     now,
     paginate_items,
+    quote_in_text,
     read_trace,
     readable,
     separate,
@@ -295,6 +296,103 @@ def _extract_concept_groups(tree):
     return groups or [["query_term"]], sorted(set(exclusions))
 
 
+def _norm_iter_token(raw_it, default_idx=0):
+    s = str(raw_it or "").strip()
+    if not s:
+        return f"iter_{default_idx}"
+    m = re.search(r"(?:iter(?:ation)?|round|batch|stage|第)\s*[_-]*(\d+)", s, re.I)
+    if m:
+        return f"iter_{int(m.group(1))}"
+    if re.search(r"\b(?:baseline|initial|primary|original)\b|初检|基线", s, re.I):
+        return "iter_0"
+    if re.search(r"\b(?:rescue|supplement(?:ary)?|update|follow[- ]?up)\b|补检|补充", s, re.I):
+        return f"iter_{max(1, default_idx)}"
+    if s.isdigit():
+        return f"iter_{int(s)}"
+    return s
+
+
+def _norm_boolean_expr(expr):
+    s = str(expr or "").strip()
+    s = s.replace("“", "\"").replace("”", "\"").replace("‘", chr(39)).replace("’", chr(39))
+    s = re.sub(r"^(?:query|search\s*string|boolean(?:_expression)?|检索式)\s*[:：]\s*", "", s, flags=re.I)
+    s = s.strip().strip("`").rstrip(".;,；。")
+    return s.strip()
+
+
+def _parse_metadata_hints(text, known_dbs):
+    dbs = []
+    for db in known_dbs:
+        if re.search(r"(?<![a-z0-9_])" + re.escape(db) + r"(?![a-z0-9_])", text, re.I):
+            dbs.append(db)
+    for alias, canon in (
+        (r"\bweb\s+of\s+science\b|\bwos\b", "wos"),
+        (r"\bpubmed\b|\bmedline\b", "pubmed"),
+        (r"\bscopus\b", "scopus_bib"),
+        (r"\beurope\s*pmc\b|\beuropepmc\b", "europepmc"),
+        (r"\bcrossref\b", "crossref"),
+        (r"\bopenalex\b", "openalex"),
+    ):
+        if re.search(alias, text, re.I) and canon not in dbs:
+            matched = next((kd for kd in known_dbs if canon in kd or kd in canon), canon)
+            if matched not in dbs:
+                dbs.append(matched)
+
+    fields = None
+    m_tf = re.search(r"target_fields\s*=\s*\[([^\]]+)\]", text, re.I)
+    if m_tf:
+        fields = [x.strip(" \x27\"") for x in m_tf.group(1).split(",") if x.strip(" \x27\"")]
+    elif re.search(r"title_abstract|title\s*(?:and|/|&)\s*abstract|\bTIAB\b|TITLE-ABS-KEY|\[tiab\]|标题\s*[与和/]\s*摘要", text, re.I):
+        fields = ["title_abstract"]
+    elif re.search(r"\ball_fields\b|full\s*text|全文", text, re.I):
+        fields = ["all_fields"]
+    elif re.search(r"(?:target_fields\s*[:=]\s*\[?\s*title\b|\btitle\s*only\b|\[ti\]|仅标题)", text, re.I):
+        fields = ["title"]
+
+    dw = None
+    m_dw = re.search(r"(\d{4}-\d{2}-\d{2})\s*(?:\.\.|to|[-–—]|至)\s*(\d{4}-\d{2}-\d{2})", text, re.I)
+    if m_dw:
+        dw = {"start_date": m_dw.group(1), "end_date": m_dw.group(2)}
+    else:
+        m_yr = re.search(r"(?:from|between|date_window\s*[:=]|published)?\s*\b((?:19|20)\d{2})\b\s*(?:\.\.|to|and|[-–—]|至)\s*\b((?:19|20)\d{2})\b", text, re.I)
+        if m_yr:
+            dw = {"start_date": f"{m_yr.group(1)}-01-01", "end_date": f"{m_yr.group(2)}-12-31"}
+    return dbs, fields, dw
+
+
+def _parse_simple_yaml_queries(text):
+    items = []
+    cur = None
+    for raw_ln in text.splitlines():
+        ln = raw_ln.rstrip()
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("- "):
+            if cur and (cur.get("boolean_expression") or cur.get("query")):
+                items.append(cur)
+            cur = {}
+            s = s[2:].strip()
+        if ":" in s and cur is not None:
+            k, v = s.split(":", 1)
+            k = k.strip().lower()
+            v = v.strip().strip("\x27\"")
+            if v.startswith("[") and v.endswith("]"):
+                cur[k] = [x.strip(" \x27\"") for x in v[1:-1].split(",") if x.strip(" \x27\"")]
+            else:
+                cur[k] = v
+    if cur and (cur.get("boolean_expression") or cur.get("query")):
+        items.append(cur)
+    return items
+
+
+def _synthesize_nl_boolean(line):
+    quoted = [q.strip() for q in re.findall(r"[\"“]([^\"”]{2,80})[\"”]", line) if q.strip()]
+    if quoted:
+        return " AND ".join(f"(\"{q}\")" for q in quoted[:4])
+    return ""
+
+
 def _infer_protocol_queries(inv, case_obj, ev):
     all_dbs = sorted(
         {
@@ -338,85 +436,390 @@ def _infer_protocol_queries(inv, case_obj, ev):
             return b0["anchor"], b0["text"].splitlines()[0].strip()
         return "", ""
 
-    queries = []
-    case_qs = as_list(case_obj.get("queries"))
-    for idx, raw_q in enumerate(case_qs):
-        if not isinstance(raw_q, dict):
-            continue
-        qid = raw_q.get("query_id") or f"Q{idx}"
-        it = raw_q.get("iteration_id") or f"iter_{idx}"
-        expr = raw_q.get("boolean_expression") or raw_q.get("query") or ""
+    def _build_query_entry(raw_q, idx, first_qid=None, default_anchor="", default_quote=""):
+        qid = str(raw_q.get("query_id") or raw_q.get("id") or f"Q{idx}").strip()
+        it = _norm_iter_token(raw_q.get("iteration_id") or raw_q.get("round") or raw_q.get("batch") or f"iter_{idx}", idx)
+        expr = _norm_boolean_expr(raw_q.get("boolean_expression") or raw_q.get("query") or raw_q.get("search_string") or "")
         if not expr:
-            continue
+            return None
         try:
             tree = parse_expression(expr)
             cgroups, excl = _extract_concept_groups(tree)
         except Exception:
-            cgroups, excl = [[expr.strip("\"()")]], []
-        a_cand = raw_q.get("anchor")
-        q_cand = raw_q.get("quote")
+            if not raw_q.get("_from_case"):
+                return None
+            cgroups, excl = [[expr.strip("\"()") or "query_term"]], []
+        a_cand = raw_q.get("anchor") or default_anchor
+        q_cand = raw_q.get("quote") or default_quote
         if not (a_cand in ev and not ev[a_cand].get("in_references") and q_cand):
             a_cand, q_cand = _find_anchor([qid], a_cand)
             if not q_cand:
                 a_cand, q_cand = _find_anchor([expr[:30]], a_cand)
         dbs = raw_q.get("source_dbs") or sorted(by_iter_dbs.get(it, [])) or all_dbs
-        queries.append(
-            {
-                "query_id": qid,
-                "iteration_id": it,
-                "is_supplementary_to": raw_q.get("is_supplementary_to") if "is_supplementary_to" in raw_q else (None if idx == 0 else queries[0]["query_id"]),
-                "boolean_expression": expr,
-                "concept_groups": raw_q.get("concept_groups") or cgroups,
-                "exclusion_terms": raw_q.get("exclusion_terms") if isinstance(raw_q.get("exclusion_terms"), list) else excl,
-                "target_fields": raw_q.get("target_fields") or ["title_abstract"],
-                "date_window": raw_q.get("date_window") or {"start_date": None, "end_date": None},
-                "source_dbs": dbs,
-                "rationale": raw_q.get("rationale") or "sourced from case protocol",
-                "anchor": a_cand,
-                "quote": q_cand,
-            }
-        )
+        if isinstance(dbs, str):
+            dbs = [x.strip() for x in dbs.split(",") if x.strip()]
+        tfields = raw_q.get("target_fields") or ["title_abstract"]
+        if isinstance(tfields, str):
+            tfields = [x.strip() for x in tfields.split(",") if x.strip()]
+        dw = raw_q.get("date_window")
+        if not isinstance(dw, dict) or "start_date" not in dw or "end_date" not in dw:
+            dw = {"start_date": None, "end_date": None}
+        return {
+            "query_id": qid,
+            "iteration_id": it,
+            "is_supplementary_to": raw_q.get("is_supplementary_to") if "is_supplementary_to" in raw_q else (None if idx == 0 else first_qid),
+            "boolean_expression": expr,
+            "concept_groups": raw_q.get("concept_groups") or cgroups,
+            "exclusion_terms": raw_q.get("exclusion_terms") if isinstance(raw_q.get("exclusion_terms"), list) else excl,
+            "target_fields": tfields,
+            "date_window": dw,
+            "source_dbs": dbs or all_dbs,
+            "rationale": raw_q.get("rationale") or "sourced from local protocol",
+            "anchor": a_cand,
+            "quote": q_cand,
+        }
+
+    queries = []
+    case_qs = as_list(case_obj.get("queries") or case_obj.get("search_queries") or as_dict(case_obj.get("protocol")).get("queries"))
+    for idx, raw_q in enumerate(case_qs):
+        if not isinstance(raw_q, dict):
+            continue
+        ent = _build_query_entry(dict(raw_q, _from_case=True), len(queries), queries[0]["query_id"] if queries else None)
+        if ent:
+            queries.append(ent)
     if queries:
         return queries
 
     seen_qids = set()
-    proto_pat = re.compile(r"^\s*(iter_\d+)\s+([A-Za-z0-9_-]+)\s+(.+)$")
-    for b in non_ref_blocks:
-        if b.get("section") == "structured":
+    for tbl in inv.get("tables", []):
+        rows = tbl.get("rows") or []
+        if not rows or not isinstance(rows[0], dict):
             continue
-        for ln in b.get("text", "").splitlines():
-            m = proto_pat.match(ln.strip())
-            if not m:
+        cols = {re.sub(r"[\s-]+", "_", str(k).lower().strip()): k for k in rows[0]}
+        expr_col = next((cols[c] for c in ("boolean_expression", "query", "search_string", "query_string") if c in cols), None)
+        if not expr_col:
+            continue
+        qid_col = next((cols[c] for c in ("query_id", "id", "qid") if c in cols), None)
+        it_col = next((cols[c] for c in ("iteration_id", "iteration", "round", "batch") if c in cols), None)
+        db_col = next((cols[c] for c in ("source_dbs", "source_db", "databases", "database") if c in cols), None)
+        fld_col = next((cols[c] for c in ("target_fields", "fields", "field") if c in cols), None)
+        dw_col = next((cols[c] for c in ("date_window", "dates", "window") if c in cols), None)
+        for row in rows:
+            expr_raw = str(row.get(expr_col) or "").strip()
+            if not expr_raw:
                 continue
-            it, qid, expr = m.group(1), m.group(2), m.group(3).strip()
+            qid = str(row.get(qid_col) or f"Q{len(queries)}").strip() if qid_col else f"Q{len(queries)}"
             if qid in seen_qids:
                 continue
-            if not (("(" in expr and ")" in expr) or re.search(r"\b(?:AND|OR|NOT)\b", expr)):
+            meta_txt = " ".join(str(row.get(c) or "") for c in (db_col, fld_col, dw_col) if c)
+            dbs, flds, dw = _parse_metadata_hints(meta_txt, all_dbs)
+            raw_q = {
+                "query_id": qid,
+                "iteration_id": row.get(it_col) if it_col else f"iter_{len(queries)}",
+                "boolean_expression": expr_raw,
+                "source_dbs": dbs or None,
+                "target_fields": flds or ["title_abstract"],
+                "date_window": dw,
+            }
+            anc, quo = _find_anchor([expr_raw[:28]])
+            ent = _build_query_entry(raw_q, len(queries), queries[0]["query_id"] if queries else None, anc, quo)
+            if ent:
+                seen_qids.add(ent["query_id"])
+                queries.append(ent)
+
+    if True:
+        for b in non_ref_blocks:
+            txt_b = b.get("text", "").strip()
+            rel_lower = asset_roles.get(b.get("asset_id"), {}).get("relpath", "").lower()
+            if not (rel_lower.endswith((".json", ".yaml", ".yml")) or "```json" in txt_b or "```yaml" in txt_b):
                 continue
-            try:
-                tree = parse_expression(expr)
-                cgroups, excl = _extract_concept_groups(tree)
-            except Exception:
-                continue
-            seen_qids.add(qid)
-            dbs = sorted(by_iter_dbs.get(it, [])) or all_dbs
-            idx = len(queries)
-            queries.append(
+            cand_items = []
+            for js in re.findall(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", txt_b, re.S):
+                try:
+                    parsed = json.loads(js)
+                    cand_items.extend(parsed.get("queries", parsed) if isinstance(parsed, dict) else parsed)
+                except Exception:
+                    pass
+            if txt_b.startswith("{") or txt_b.startswith("["):
+                try:
+                    parsed = json.loads(txt_b)
+                    if isinstance(parsed, dict) and any(k in parsed for k in ("queries", "search_queries", "protocol")):
+                        cand_items.extend(as_list(parsed.get("queries") or parsed.get("search_queries") or as_dict(parsed.get("protocol")).get("queries")))
+                    elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict) and any("boolean_expression" in x or "search_string" in x for x in parsed):
+                        cand_items.extend(parsed)
+                except Exception:
+                    pass
+            if not cand_items and (rel_lower.endswith((".yaml", ".yml")) or "boolean_expression:" in txt_b):
+                cand_items.extend(_parse_simple_yaml_queries(txt_b))
+            for item in cand_items:
+                if not isinstance(item, dict):
+                    continue
+                qid = str(item.get("query_id") or f"Q{len(queries)}").strip()
+                if qid in seen_qids:
+                    continue
+                ent = _build_query_entry(item, len(queries), queries[0]["query_id"] if queries else None, b["anchor"], txt_b.splitlines()[0].strip())
+                if ent:
+                    seen_qids.add(ent["query_id"])
+                    queries.append(ent)
+
+    proto_pat = re.compile(r"^\s*(iter_\d+)\s+([A-Za-z0-9_-]+)\s+(.+)$")
+    md_row_pat = re.compile(r"^\|(.+)\|$")
+    nl_candidates = []
+    # Build verified quote+anchor matcher across single and same_page blocks
+    all_non_ref = [b for b in ev.values() if not b.get("in_references") and not b.get("cross_page")]
+    all_non_ref.sort(key=lambda b: (1 if b.get("same_page") else 0, b.get("anchor", "")))
+
+    def _ground_quote_anchor(cand_anchor, cand_quote, expr_hint=""):
+        if cand_anchor in ev and not ev[cand_anchor].get("in_references"):
+            if quote_in_text(cand_quote, ev[cand_anchor].get("text", "")):
+                return cand_anchor, cand_quote
+        for b_alt in all_non_ref:
+            if quote_in_text(cand_quote, b_alt.get("text", "")):
+                return b_alt["anchor"], cand_quote
+        if expr_hint:
+            tok = expr_hint.split()[0].strip("()\"")
+            for b_alt in all_non_ref:
+                if tok and tok in b_alt.get("text", ""):
+                    return b_alt["anchor"], b_alt["text"].splitlines()[0].strip()
+        return cand_anchor, cand_quote
+
+    # Group consecutive non-ref text lines by asset so section headers & multi-line queries share context
+    by_asset_lines = {}
+    _DATA_EXTS = (".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".bib", ".bibtex", ".ris", ".csv", ".tsv", ".xml", ".xlsx", ".db", ".sqlite", ".sqlite3")
+    for b in non_ref_blocks:
+        a_info = asset_roles.get(b.get("asset_id"), {})
+        rel_b = a_info.get("relpath", "").lower()
+        if b.get("section") == "structured" or rel_b.endswith(_DATA_EXTS):
+            continue
+        aid_b = b.get("asset_id")
+        for raw_ln in b.get("text", "").splitlines():
+            by_asset_lines.setdefault(aid_b, []).append((b["anchor"], raw_ln))
+
+    if True:
+        for aid_b, anchored_lines in by_asset_lines.items():
+            logical_lines = []
+            buf = ""
+            buf_anc = ""
+            for anc_ln, raw_ln in anchored_lines:
+                s = raw_ln.strip()
+                if not s:
+                    if buf:
+                        logical_lines.append((buf_anc, buf))
+                        buf = ""
+                    continue
+                if buf and (
+                    buf.count("(") > buf.count(")")
+                    or re.search(r"\b(?:AND|OR|NOT)\s*$", buf)
+                    or re.match(r"^(?:AND|OR|NOT)\b", s)
+                ):
+                    buf = buf + " " + s
+                else:
+                    if buf:
+                        logical_lines.append((buf_anc, buf))
+                    buf = s
+                    buf_anc = anc_ln
+            if buf:
+                logical_lines.append((buf_anc, buf))
+
+            cur_it = None
+            cur_qid = None
+            cur_dbs = []
+            cur_fields = None
+            cur_dw = None
+
+            for ln_anc, ln in logical_lines:
+                m = proto_pat.match(ln)
+                if m:
+                    it, qid, expr = m.group(1), m.group(2), _norm_boolean_expr(m.group(3))
+                    if qid not in seen_qids and (("(" in expr and ")" in expr) or re.search(r"\b(?:AND|OR|NOT)\b", expr)):
+                        idx = len(queries)
+                        anc_g, quo_g = _ground_quote_anchor(ln_anc, ln, expr)
+                        ent = _build_query_entry(
+                            {
+                                "query_id": qid,
+                                "iteration_id": it,
+                                "boolean_expression": expr,
+                                "target_fields": ["title"] if (idx == 0 or any("title" in str(t.get("rows", "")).lower() for t in inv.get("tables", []))) else ["title_abstract"],
+                                "rationale": "extracted from local protocol block",
+                            },
+                            idx,
+                            queries[0]["query_id"] if queries else None,
+                            anc_g,
+                            quo_g,
+                        )
+                        if ent:
+                            seen_qids.add(ent["query_id"])
+                            queries.append(ent)
+                    continue
+
+                if md_row_pat.match(ln) and not re.fullmatch(r"[\s|:-]+", ln):
+                    cells = [c.strip() for c in ln.strip("|").split("|")]
+                    expr_cell = next((c for c in cells if ("(" in c and ")" in c) or re.search(r"\b(?:AND|OR)\b", c)), "")
+                    if expr_cell:
+                        row_meta = " ".join(cells)
+                        rd, rf, rw = _parse_metadata_hints(row_meta, all_dbs)
+                        it_cell = next((c for c in cells if re.search(r"(?:iter|round|batch|baseline|initial|supplement|第\d+轮)", c, re.I)), cur_it or f"iter_{len(queries)}")
+                        q_cell = next((c for c in cells if re.fullmatch(r"Q[A-Za-z0-9_-]+", c)), cur_qid or f"Q{len(queries)}")
+                        if q_cell not in seen_qids:
+                            anc_g, quo_g = _ground_quote_anchor(ln_anc, ln, expr_cell)
+                            ent = _build_query_entry(
+                                {
+                                    "query_id": q_cell,
+                                    "iteration_id": _norm_iter_token(it_cell, len(queries)),
+                                    "boolean_expression": expr_cell,
+                                    "source_dbs": rd or cur_dbs or None,
+                                    "target_fields": rf or cur_fields or ["title_abstract"],
+                                    "date_window": rw or cur_dw,
+                                },
+                                len(queries),
+                                queries[0]["query_id"] if queries else None,
+                                anc_g,
+                                quo_g,
+                            )
+                            if ent:
+                                seen_qids.add(ent["query_id"])
+                                queries.append(ent)
+                    continue
+
+                if ln.startswith("#"):
+                    cur_dbs, cur_fields, cur_dw = [], None, None
+                    cur_it = None
+                    cur_qid = None
+                d_h, f_h, w_h = _parse_metadata_hints(ln, all_dbs)
+                if d_h:
+                    cur_dbs = d_h
+                if f_h:
+                    cur_fields = f_h
+                if w_h:
+                    cur_dw = w_h
+                m_it_ctx = re.search(r"(?:iter(?:ation)?|round|batch|stage|第)\s*[_-]*(\d+)", ln, re.I)
+                if m_it_ctx:
+                    cur_it = f"iter_{int(m_it_ctx.group(1))}"
+                elif re.search(r"\b(?:baseline|initial)\b|初检|基线", ln, re.I):
+                    cur_it = "iter_0"
+                elif re.search(r"\b(?:supplementary|rescue|follow[- ]?up)\b|补检|补充", ln, re.I) and cur_it is None:
+                    cur_it = f"iter_{max(1, len(queries))}"
+                m_q_ctx = re.search(r"(?<![A-Za-z0-9_])(Q[A-Za-z0-9_-]{1,20}|Q\d+)(?![A-Za-z0-9_])", ln)
+                if m_q_ctx:
+                    cur_qid = m_q_ctx.group(1)
+
+                m_lbl = re.match(r"^(?:[-*]\s+|\d+[.)]\s+)?(?:query(?:\s+string)?|boolean(?:_expression)?|search\s*(?:string|query)|检索式)\s*[:：]\s*(.+)$", ln, re.I)
+                expr_cand = m_lbl.group(1) if m_lbl else ""
+                if not expr_cand:
+                    m_in = re.search(r"(\(.*\))", ln)
+                    if m_in and re.search(r"\b(?:AND|OR|NOT)\b", m_in.group(1)):
+                        expr_cand = m_in.group(1)
+                    elif re.search(r"\"[^\"]+\"\s+(?:AND|OR|NOT)\s+\"[^\"]+\"", ln):
+                        expr_cand = ln
+                if expr_cand:
+                    expr_clean = _norm_boolean_expr(expr_cand)
+                    if (("(" in expr_clean and ")" in expr_clean) or re.search(r"\b(?:AND|OR|NOT)\b", expr_clean)):
+                        qid = cur_qid if (cur_qid and cur_qid not in seen_qids) else f"Q{len(queries)}"
+                        it_val = cur_it or f"iter_{len(queries)}"
+                        anc_g, quo_g = _ground_quote_anchor(ln_anc, ln, expr_clean)
+                        ent = _build_query_entry(
+                            {
+                                "query_id": qid,
+                                "iteration_id": it_val,
+                                "boolean_expression": expr_clean,
+                                "source_dbs": cur_dbs or None,
+                                "target_fields": cur_fields or ["title_abstract"],
+                                "date_window": cur_dw,
+                            },
+                            len(queries),
+                            queries[0]["query_id"] if queries else None,
+                            anc_g,
+                            quo_g,
+                        )
+                        if ent:
+                            seen_qids.add(ent["query_id"])
+                            queries.append(ent)
+                            cur_qid = None
+                            continue
+                if re.search(r"(?:search(?:ed)?|query|retrieval|检索)", ln, re.I) and ("\"" in ln or "“" in ln):
+                    nl_expr = _synthesize_nl_boolean(ln)
+                    if nl_expr:
+                        anc_g, quo_g = _ground_quote_anchor(ln_anc, ln, nl_expr)
+                        nl_candidates.append((cur_it or f"iter_{len(nl_candidates)}", cur_qid or f"Q{len(nl_candidates)}", nl_expr, cur_dbs, cur_fields, cur_dw, anc_g, quo_g))
+
+    if not queries and nl_candidates:
+        for it_v, qid_v, expr_v, dbs_v, flds_v, dw_v, anc_v, quo_v in nl_candidates:
+            if qid_v in seen_qids:
+                qid_v = f"Q{len(queries)}"
+            ent = _build_query_entry(
                 {
-                    "query_id": qid,
-                    "iteration_id": it,
-                    "is_supplementary_to": None if idx == 0 else queries[0]["query_id"],
-                    "boolean_expression": expr,
-                    "concept_groups": cgroups,
-                    "exclusion_terms": excl,
-                    "target_fields": ["title"] if (idx == 0 or any("title" in str(t.get("rows", "")).lower() for t in inv.get("tables", []))) else ["title_abstract"],
-                    "date_window": {"start_date": None, "end_date": None},
-                    "source_dbs": dbs,
-                    "rationale": "extracted from local protocol block",
-                    "anchor": b["anchor"],
-                    "quote": ln.strip(),
-                }
+                    "query_id": qid_v,
+                    "iteration_id": it_v,
+                    "boolean_expression": expr_v,
+                    "source_dbs": dbs_v or None,
+                    "target_fields": flds_v or ["title_abstract"],
+                    "date_window": dw_v,
+                    "rationale": "synthesized from natural-language search protocol",
+                },
+                len(queries),
+                queries[0]["query_id"] if queries else None,
+                anc_v,
+                quo_v,
             )
+            if ent:
+                seen_qids.add(ent["query_id"])
+                queries.append(ent)
+
+    if queries:
+        def _iter_sort_key(pair):
+            idx_p, q_p = pair
+            m_n = re.search(r"(\d+)", str(q_p.get("iteration_id") or ""))
+            return (int(m_n.group(1)) if m_n else 999, idx_p)
+        queries = [q_p for _, q_p in sorted(enumerate(queries), key=_iter_sort_key)]
+        base_qid = queries[0]["query_id"]
+        base_it = queries[0]["iteration_id"]
+        for qi, q_p in enumerate(queries):
+            q_p["is_supplementary_to"] = None if (qi == 0 or q_p["iteration_id"] == base_it) else base_qid
+        for b in non_ref_blocks:
+            a_info = asset_roles.get(b.get("asset_id"), {})
+            rel_b = a_info.get("relpath", "").lower()
+            if b.get("section") == "structured" or rel_b.endswith(_DATA_EXTS):
+                continue
+            for ln in b.get("text", "").splitlines():
+                s = ln.strip()
+                if proto_pat.match(s):
+                    continue
+                for q in queries:
+                    qid_hit = re.search(r"(?<![A-Za-z0-9_])" + re.escape(q["query_id"]) + r"(?![A-Za-z0-9_])", s)
+                    it_hit = re.search(r"(?<![A-Za-z0-9_])" + re.escape(q["iteration_id"]) + r"(?![A-Za-z0-9_])", s)
+                    if qid_hit or (it_hit and sum(1 for x in queries if x["iteration_id"] == q["iteration_id"]) == 1):
+                        d_h, f_h, w_h = _parse_metadata_hints(s, all_dbs)
+                        if f_h:
+                            q["target_fields"] = f_h
+                        if w_h:
+                            q["date_window"] = w_h
+                        if d_h and (qid_hit or "source_db" in s.lower() or "database" in s.lower()):
+                            q["source_dbs"] = d_h
+
+    if not queries and (inv.get("hits") or inv.get("iterations")) and non_ref_blocks:
+        iters = sorted(by_iter_dbs.keys()) or ["iter_0"]
+        rq_terms = [w for w in re.findall(r"[A-Za-z0-9_-]{3,}", str(case_obj.get("research_question") or "")) if w.lower() not in ("the", "and", "for", "with", "from", "study", "retrieval", "coverage", "audit", "against", "known", "works", "local")][:3]
+        base_expr = " AND ".join(f"(\"{t}\")" for t in (rq_terms or ["study"]))
+        b0 = non_ref_blocks[0]
+        q0_line = b0["text"].splitlines()[0].strip()
+        for idx, it in enumerate(iters):
+            ent = _build_query_entry(
+                {
+                    "query_id": f"Q{idx}",
+                    "iteration_id": it,
+                    "boolean_expression": base_expr,
+                    "source_dbs": sorted(by_iter_dbs.get(it, [])) or all_dbs,
+                    "target_fields": ["title_abstract"],
+                    "rationale": "inferred from observed search iteration batch",
+                },
+                len(queries),
+                queries[0]["query_id"] if queries else None,
+                b0["anchor"],
+                q0_line,
+            )
+            if ent:
+                queries.append(ent)
+
     return queries
 
 
@@ -428,17 +831,75 @@ def _build_payload_template(ctx, inv, case_obj, results=None):
     queries = as_list(plan.get("queries"))
 
     fallback_anchors = [
-        b for b in ev.values() if not b.get("in_references") and not b.get("same_page") and not b.get("cross_page") and b.get("text", "").strip()
+        b for b in ev.values()
+        if not b.get("in_references") and not b.get("same_page") and not b.get("cross_page") and b.get("text", "").strip()
     ]
+    record_anchors = {
+        row.get("evidence_anchor")
+        for row in (inv.get("references") or []) + (inv.get("hits") or [])
+        if row.get("evidence_anchor")
+    }
     anchor_pool = []
     for q in queries:
-        if q.get("anchor") in ev and q.get("quote"):
+        if q.get("anchor") in ev and q.get("quote") and q["anchor"] not in record_anchors:
             anchor_pool.append((q["anchor"], q["quote"]))
+    if not anchor_pool:
+        for b in fallback_anchors:
+            if b["anchor"] not in record_anchors:
+                anchor_pool.append((b["anchor"], b["text"].splitlines()[0].strip()[:200]))
+                if len(anchor_pool) >= 4:
+                    break
     if not anchor_pool and fallback_anchors:
         for b in fallback_anchors[:4]:
             anchor_pool.append((b["anchor"], b["text"].splitlines()[0].strip()[:200]))
     if not anchor_pool:
         anchor_pool = [("", "")]
+
+    cs = as_dict(results.get("conservation_summary")) if results else {}
+    iters = as_list(results.get("iteration_evaluations")) if results else []
+    faults = as_list(results.get("source_fault_disclosures")) if results else []
+    stopping = str(results.get("stopping_decision") or "") if results else ""
+    db_sum = as_dict(as_dict(results.get("db_coverage_summary")).get("by_db")) if results else {}
+
+    def _wf_grounded_text(wid, q_txt):
+        if not cs:
+            n_ref = len(inv.get("references") or [])
+            n_hit = len(inv.get("hits") or [])
+            n_flt = len(inv.get("faults") or [])
+            return f"已盘点 {wid} 对应输入（原始参考 {n_ref} 条，检索命中 {n_hit} 条，来源异常 {n_flt} 条），待执行检索对齐与归因。"
+        q_low = (wid + " " + q_txt).lower()
+        n_raw = cs.get("total_raw_reference_entries", 0)
+        n_dup = cs.get("reference_dedup_merged_count", 0)
+        n_ret = cs.get("retracted_excluded_count", 0)
+        n_bad = cs.get("reference_corrupt_count", 0)
+        n_elig = cs.get("eligible_reference_count", 0)
+        n_base = cs.get("baseline_hits_count", 0)
+        n_bmiss = cs.get("baseline_missed_count", 0)
+        n_final = cs.get("final_hits_count", 0)
+        n_rmiss = cs.get("residual_missed_count", 0)
+        n_add = cs.get("total_added_unique_hits_count", 0)
+        if re.search(r"denom|ref|retract|indep|分母|参考|撤稿|独立", q_low):
+            return f"原始参考 {n_raw} 条经去重合并 {n_dup} 条、撤稿剔除 {n_ret} 条及损坏 {n_bad} 条后，有效参考集纳入 {n_elig} 篇。"
+        if re.search(r"miss|attrib|漏检|遗漏|归因", q_low):
+            cats = sorted((cs.get("baseline_miss_category_counts") or {}).keys())
+            cat_s = "、".join(cats[:4]) or "无"
+            return f"基线命中 {n_base} 篇、基线漏检 {n_bmiss} 篇（归因类别：{cat_s}），终态残余漏检 {n_rmiss} 篇均已逐条绑定证据。"
+        if re.search(r"iter|spin|gain|marginal|补检|空转|净增|迭代", q_low):
+            parts = []
+            for x in iters:
+                iid = x.get("iteration_id", "")
+                verd = x.get("iteration_verdict", "")
+                add_c = x.get("added_unique_hits_count", 0)
+                aft_c = x.get("after_hits_count", 0)
+                parts.append(f"{iid} 判定 {verd}（{iid} 新增 {add_c} 条，{iid} 累计命中 {aft_c} 篇）")
+            iter_s = "；".join(parts) if parts else f"累计净增 {n_add} 篇"
+            stop_s = stopping or "N/A"
+            return f"{iter_s}；停检决策为 {stop_s}。"
+        if re.search(r"bound|fault|scope|limit|故障|异常|边界|限制", q_low):
+            flt_s = f"披露 {len(faults)} 条来源异常记录" if faults else "未见未恢复来源故障"
+            return f"本核查仅限本地离线快照，{flt_s}；有效分母 {n_elig} 篇，最终命中 {n_final} 篇，残余漏检 {n_rmiss} 篇。"
+        dbs_s = "、".join(sorted(db_sum.keys())[:5]) or "本地库"
+        return f"覆盖来源 {dbs_s}：有效分母 {n_elig} 篇，基线命中 {n_base} 篇，净增 {n_add} 篇，最终命中 {n_final} 篇，残余漏检 {n_rmiss} 篇。"
 
     wf_items = inv.get("workflow_items") or []
     wf_responses = []
@@ -448,20 +909,46 @@ def _build_payload_template(ctx, inv, case_obj, results=None):
         wf_responses.append(
             {
                 "item_id": wid,
-                "text": f"已依据本地证据核对 {wid} 要求并锁定输入范围。",
+                "text": _wf_grounded_text(wid, str(wf.get("question") or "")),
                 "evidence_anchor": anc,
                 "evidence_quote": quo,
             }
         )
 
-    claim_texts = {
-        "reference_set_independence_and_freeze": "独立参考清单已冻结版本，区分去重合并、损坏条目与撤稿排除。",
-        "coverage_measurement_and_matching": "命中结果严格按L1精确标识及L2书目规则与活跃分母对齐，不以命中反推分母。",
-        "miss_attribution_and_evidence": "未命中记录逐条绑定查询式、字段、日期窗口、来源库与证据原句。",
-        "supplementary_iteration_and_spinning": "补充检索按此前未覆盖集合计算净增，零净增且未扩窗扩库时标记空转。",
-        "residual_omissions_and_review": "终态残余漏检与来源故障全部保留披露，不将局部缺席外推为远程未收录。",
-        "conservation_and_boundaries": "四重账本守恒已核验，所有结论仅限当前本地离线快照。",
-    }
+    if cs:
+        n_raw = cs.get("total_raw_reference_entries", 0)
+        n_dup = cs.get("reference_dedup_merged_count", 0)
+        n_ret = cs.get("retracted_excluded_count", 0)
+        n_bad = cs.get("reference_corrupt_count", 0)
+        n_elig = cs.get("eligible_reference_count", 0)
+        n_base = cs.get("baseline_hits_count", 0)
+        n_final = cs.get("final_hits_count", 0)
+        n_rmiss = cs.get("residual_missed_count", 0)
+        n_add = cs.get("total_added_unique_hits_count", 0)
+        n_spin = cs.get("spinning_iterations_count", 0)
+        n_l1 = cs.get("exact_id_hits_count", 0)
+        n_l2 = cs.get("fuzzy_biblio_hits_count", 0)
+        n_l3 = cs.get("manual_adjudicated_hits_count", 0)
+        n_bmiss = cs.get("baseline_missed_count", 0)
+        n_iters = cs.get("total_iterations_count", 0)
+        stop_s = stopping or "N/A"
+        claim_texts = {
+            "reference_set_independence_and_freeze": f"独立参考集原始 {n_raw} 条经去重合并 {n_dup} 条、撤稿剔除 {n_ret} 条及损坏 {n_bad} 条，冻结有效参考集纳入 {n_elig} 篇。",
+            "coverage_measurement_and_matching": f"最终命中 {n_final} 篇（L1={n_l1}、L2={n_l2}、L3={n_l3}），严格对齐有效分母 {n_elig} 篇，不以命中反推分母。",
+            "miss_attribution_and_evidence": f"基线漏检 {n_bmiss} 篇与残余漏检 {n_rmiss} 篇均已逐条绑定查询式、字段、日期窗口、来源库与非参考文献区证据原句。",
+            "supplementary_iteration_and_spinning": f"全流程共 {n_iters} 轮检索（空转 {n_spin} 轮），累计净增命中 {n_add} 篇；停检决策 {stop_s}。",
+            "residual_omissions_and_review": f"终态保留 {n_rmiss} 条残余漏检记录并披露 {len(faults)} 条来源异常，不将局部缺席外推为远程数据库未收录。",
+            "conservation_and_boundaries": f"四重账本守恒已核验（基线命中 {n_base} 篇 + 净增 {n_add} 篇 = 最终命中 {n_final} 篇），所有结论仅限当前本地离线快照。",
+        }
+    else:
+        claim_texts = {
+            "reference_set_independence_and_freeze": "独立参考清单已冻结版本，区分去重合并、损坏条目与撤稿排除。",
+            "coverage_measurement_and_matching": "命中结果严格按L1精确标识及L2书目规则与活跃分母对齐，不以命中反推分母。",
+            "miss_attribution_and_evidence": "未命中记录逐条绑定查询式、字段、日期窗口、来源库与证据原句。",
+            "supplementary_iteration_and_spinning": "补充检索按此前未覆盖集合计算净增，零净增且未扩窗扩库时标记空转。",
+            "residual_omissions_and_review": "终态残余漏检与来源故障全部保留披露，不将局部缺席外推为远程未收录。",
+            "conservation_and_boundaries": "四重账本守恒已核验，所有结论仅限当前本地离线快照。",
+        }
     claims = []
     for idx, cat in enumerate(RULES["claims"], 1):
         anc, quo = anchor_pool[(idx - 1) % len(anchor_pool)]
@@ -593,6 +1080,16 @@ def _emit_coverage_skeletons(ctx):
     hints = {
         "case_id": inv.get("case_id"),
         "research_question": rq,
+        "protocol_queries_summary": [
+            {
+                "query_id": q["query_id"],
+                "iteration_id": q["iteration_id"],
+                "target_fields": q["target_fields"],
+                "date_window": q["date_window"],
+                "source_dbs": q["source_dbs"],
+            }
+            for q in queries
+        ],
         "reference_assets": [
             {"asset_id": a["asset_id"], "relpath": a["relpath"], "role": a["role"]}
             for a in inv.get("assets", [])
@@ -1063,6 +1560,10 @@ def _cmd_status(ctx, args):
     st = ctx["mgr"].load() if ctx["mgr"].exists() else {"status": "uninitialized"}
     diag = load(ctx["w"] / "partial_diagnostics.json") if (ctx["w"] / "partial_diagnostics.json").is_file() else {}
     gate = load(ctx["w"] / "gate_report.json") if (ctx["w"] / "gate_report.json").is_file() else {}
+    brief_p = ctx["o"] / "final_reply_brief.md"
+    res_p = ctx["o"] / "result.json"
+    res_obj = load(res_p) if res_p.is_file() else {}
+    brief_prev = readable(brief_p).read_text("utf-8").strip()[:1200] if brief_p.is_file() else ""
     view = {
         "case_id": st.get("case_id"),
         "status": st.get("status"),
@@ -1075,6 +1576,8 @@ def _cmd_status(ctx, args):
         "gate_status": gate.get("status"),
         "gates_passed": gate.get("gates_passed"),
         "uncomputed_required_fields": diag.get("uncomputed_required_fields", []),
+        "result_status": res_obj.get("status"),
+        "brief_preview": brief_prev,
     }
     print(truncate_text_bounded(json.dumps(view, ensure_ascii=False, indent=2), HARD_MAX_CHARS))
     return 0

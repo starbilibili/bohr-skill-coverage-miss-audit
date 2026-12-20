@@ -1,7 +1,7 @@
 from coverage_reconciler import *
 
 RESULT_HARD_LIMIT = 72000
-RESULT_TARGET_BYTES = 68000
+RESULT_TARGET_BYTES = 65500
 OUTPUT_MAX_FILES = 200
 OUTPUT_MAX_FILE_BYTES = 20 * 1024 * 1024
 COMPACT_POINTER_NOTE = (
@@ -353,11 +353,31 @@ def _finalize_item(out, orig, req_keys, allowed_keys, closed):
     return out
 
 
+DETAIL_ARRAY_KEYS = (
+    "residual_missed_records",
+    "reference_coverage_matrix",
+    "missed_records",
+    "search_candidates",
+    "retained_reference_graph",
+    "corrupt_records",
+)
+
+
+def _clip_str(val, limit, min_floor=24):
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    cap = max(min_floor, limit)
+    if len(s) <= cap:
+        return s
+    return s[:cap].rstrip()
+
+
 def _slim_miss_row(row, req_keys, allowed_keys, closed, minimal=False):
     if not isinstance(row, dict):
         return row
     keep = (
-        ("canonical_ref_id", "iteration_id", "miss_category", "query_id", "source_db")
+        ("canonical_ref_id", "iteration_id", "miss_category", "query_id", "source_db", "evidence_anchor")
         if minimal
         else (
             "canonical_ref_id",
@@ -371,15 +391,45 @@ def _slim_miss_row(row, req_keys, allowed_keys, closed, minimal=False):
         )
     )
     out = {k: row[k] for k in keep if k in row and row[k] != ""}
-    if not minimal:
-        expl = row.get("residual_explanation")
-        if isinstance(expl, str) and expl:
-            out["residual_explanation"] = expl[:80]
-        anom = row.get("identifier_anomaly")
-        if isinstance(anom, dict) and (anom.get("errors") or anom.get("suspects")):
-            out["identifier_anomaly"] = {
-                k: anom[k] for k in ("errors", "suspects") if anom.get(k)
-            }
+    for idk in ("doi", "pmid", "pmcid", "arxiv_id", "openalex_id"):
+        val = row.get(idk)
+        if isinstance(val, str) and val:
+            out[idk] = val
+    eq = row.get("evidence_quote")
+    if isinstance(eq, str) and eq.strip():
+        out["evidence_quote"] = _clip_str(eq, 56 if minimal else 96, min_floor=24)
+    expl = row.get("residual_explanation")
+    if isinstance(expl, str) and expl.strip():
+        out["residual_explanation"] = _clip_str(expl, 64 if minimal else 110, min_floor=24)
+    anom = row.get("identifier_anomaly")
+    if isinstance(anom, dict):
+        compact_anom = {}
+        for ak in ("errors", "suspects", "reference"):
+            if anom.get(ak):
+                compact_anom[ak] = anom[ak]
+        if compact_anom:
+            out["identifier_anomaly"] = compact_anom
+    ae = row.get("attribution_evidence")
+    if isinstance(ae, dict) and ae:
+        compact_ae = {}
+        for ak in ("excluded_terms", "missing_groups", "published_date", "indexed_date", "faults", "query_anchor"):
+            if ae.get(ak) not in ("", [], None):
+                compact_ae[ak] = ae[ak]
+        for bk in ("broad_match", "narrow_match"):
+            if bk in ae:
+                compact_ae[bk] = ae[bk]
+        if not minimal and isinstance(ae.get("query"), str) and ae["query"].strip():
+            compact_ae["query"] = _clip_str(ae["query"], 72, min_floor=24)
+        if isinstance(ae.get("query_quote"), str) and ae["query_quote"].strip():
+            compact_ae["query_quote"] = _clip_str(ae["query_quote"], 40 if minimal else 56, min_floor=24)
+        if not compact_ae:
+            for ak, av in ae.items():
+                if av not in ("", [], {}, None) and ak not in ("offline_record_counts", "term_locations"):
+                    compact_ae[ak] = av[:64] if isinstance(av, str) else av
+                    if len(compact_ae) >= 3:
+                        break
+        if compact_ae:
+            out["attribution_evidence"] = compact_ae
     return _finalize_item(out, row, req_keys, allowed_keys, closed)
 
 
@@ -389,10 +439,12 @@ def _slim_matrix_row(row, req_keys, allowed_keys, closed, minimal=False):
     keep = (
         (
             "canonical_ref_id",
+            "availability_status",
+            "excluded_from_active_denominator",
             "baseline_hit_status",
             "final_hit_status",
             "final_match_tier",
-            "excluded_from_active_denominator",
+            "evidence_anchor",
         )
         if minimal
         else (
@@ -406,33 +458,220 @@ def _slim_matrix_row(row, req_keys, allowed_keys, closed, minimal=False):
         )
     )
     out = {k: row[k] for k in keep if k in row}
-    if not minimal:
-        title = row.get("title")
-        if isinstance(title, str) and title:
-            out["title"] = title[:80]
-        for idk in ("doi", "pmid", "arxiv_id"):
-            val = row.get(idk)
-            if isinstance(val, str) and val:
-                out[idk] = val
+    for opt_k in ("retracted_flag", "matched_iteration_id", "miss_category"):
+        val = row.get(opt_k)
+        if val not in ("", [], None, False):
+            out[opt_k] = val
+    title = row.get("title")
+    if isinstance(title, str) and title.strip():
+        out["title"] = _clip_str(title, 80 if minimal else 128, min_floor=24)
+    for idk in ("doi", "pmid", "pmcid", "arxiv_id", "openalex_id"):
+        val = row.get(idk)
+        if isinstance(val, str) and val:
+            out[idk] = val
+    eq = row.get("evidence_quote")
+    if isinstance(eq, str) and eq.strip():
+        out["evidence_quote"] = _clip_str(eq, 48 if minimal else 80, min_floor=24)
+    if not minimal and isinstance(row.get("matches"), list) and row["matches"]:
+        out["matches"] = [
+            {
+                mk: mv
+                for mk, mv in m.items()
+                if mk in ("iteration_id", "source_db", "tier", "search_raw_id") and mv not in ("", None)
+            }
+            for m in row["matches"][:2]
+            if isinstance(m, dict)
+        ]
     return _finalize_item(out, row, req_keys, allowed_keys, closed)
 
 
-def _slim_candidate_row(row, req_keys, allowed_keys, closed):
+def _slim_candidate_row(row, req_keys, allowed_keys, closed, minimal=False):
     if not isinstance(row, dict):
         return row
-    keep = ("canonical_id", "raw_id", "source_db", "iteration_id", "doi", "pmid", "arxiv_id", "published_year")
-    out = {k: row[k] for k in keep if k in row and row[k] != ""}
-    if isinstance(row.get("title"), str) and row["title"]:
-        out["title"] = row["title"][:60]
+    keep = (
+        "canonical_id",
+        "raw_id",
+        "source_db",
+        "iteration_id",
+        "query_id",
+        "doi",
+        "pmid",
+        "pmcid",
+        "arxiv_id",
+        "openalex_id",
+        "published_year",
+        "screening_reason",
+        "evidence_anchor",
+    )
+    out = {k: row[k] for k in keep if k in row and row[k] not in ("", None)}
+    if isinstance(row.get("matched_refs"), list) and row["matched_refs"]:
+        out["matched_refs"] = row["matched_refs"][:5]
+    if isinstance(row.get("search_iteration_ids"), list) and row["search_iteration_ids"]:
+        out["search_iteration_ids"] = row["search_iteration_ids"][:4]
+    if isinstance(row.get("title"), str) and row["title"].strip():
+        out["title"] = _clip_str(row["title"], 72 if minimal else 110, min_floor=24)
+    if isinstance(row.get("evidence_quote"), str) and row["evidence_quote"].strip():
+        out["evidence_quote"] = _clip_str(row["evidence_quote"], 48 if minimal else 72, min_floor=24)
     return _finalize_item(out, row, req_keys, allowed_keys, closed)
 
 
-def _slim_graph_item(item, req_keys, allowed_keys, closed):
+def _slim_graph_item(item, req_keys, allowed_keys, closed, minimal=False):
     if not isinstance(item, dict):
         return item
-    keep = ("id", "canonical_ref_id", "source", "target", "relation", "doi")
-    out = {k: item[k] for k in keep if k in item and item[k] != ""}
+    keep = ("id", "canonical_ref_id", "source", "target", "relation", "is_seed", "role", "doi", "pmid", "arxiv_id", "evidence_anchor")
+    out = {k: item[k] for k in keep if k in item and item[k] not in ("", None)}
+    if isinstance(item.get("evidence_quote"), str) and item["evidence_quote"].strip():
+        out["evidence_quote"] = _clip_str(item["evidence_quote"], 40 if minimal else 64, min_floor=24)
     return _finalize_item(out, item, req_keys, allowed_keys, closed)
+
+
+def _slim_corrupt_row(row, req_keys, allowed_keys, closed, minimal=False):
+    if not isinstance(row, dict):
+        return row
+    keep = ("raw_id", "asset_id", "source_role", "corrupt", "iteration_id", "source_db", "doi", "pmid", "arxiv_id", "evidence_anchor", "issues")
+    out = {k: row[k] for k in keep if k in row and row[k] not in ("", None, [])}
+    if isinstance(row.get("title"), str) and row["title"].strip():
+        out["title"] = _clip_str(row["title"], 72 if minimal else 96, min_floor=24)
+    if isinstance(row.get("evidence_quote"), str) and row["evidence_quote"].strip():
+        out["evidence_quote"] = _clip_str(row["evidence_quote"], 40 if minimal else 64, min_floor=24)
+    return _finalize_item(out, row, req_keys, allowed_keys, closed)
+
+
+def _spread_order(indices):
+    n = len(indices)
+    if n <= 2:
+        return list(indices)
+    out = [indices[0], indices[-1]]
+    used = {0, n - 1}
+    step = n / 2.0
+    while len(out) < n:
+        pos = step / 2.0
+        added = False
+        while pos < n:
+            i = int(pos)
+            if i not in used:
+                used.add(i)
+                out.append(indices[i])
+                added = True
+            pos += step
+        if not added:
+            for i in range(n):
+                if i not in used:
+                    used.add(i)
+                    out.append(indices[i])
+                    break
+        step /= 2.0
+    return out
+
+
+def _round_robin_buckets(buckets_dict):
+    if not buckets_dict:
+        return []
+    ordered_keys = sorted(buckets_dict)
+    queues = [_spread_order(buckets_dict[k]) for k in ordered_keys]
+    out = []
+    pos = 0
+    while True:
+        progressed = False
+        for q in queues:
+            if pos < len(q):
+                out.append(q[pos])
+                progressed = True
+        if not progressed:
+            break
+        pos += 1
+    return out
+
+
+def _stratified_order(key, rows, residual_ids):
+    n = len(rows)
+    if n <= 1:
+        return list(range(n))
+    if key == "reference_coverage_matrix":
+        t1, t2, t3 = {}, {}, {}
+        for idx, r in enumerate(rows):
+            if not isinstance(r, dict):
+                t3.setdefault(("other",), []).append(idx)
+                continue
+            cid = r.get("canonical_ref_id", "")
+            fstat = r.get("final_hit_status", "")
+            bstat = r.get("baseline_hit_status", "")
+            avail = r.get("availability_status", "")
+            excl = bool(r.get("excluded_from_active_denominator") or r.get("retracted_flag"))
+            if cid in residual_ids or (fstat and fstat != "hit") or excl or avail == "unavailable_fulltext":
+                sk = (str(fstat), str(r.get("miss_category") or ""), str(avail), str(excl))
+                t1.setdefault(sk, []).append(idx)
+            elif bstat and bstat != "hit":
+                sk = (str(r.get("miss_category") or ""), str(r.get("matched_iteration_id") or ""), str(r.get("final_match_tier") or ""))
+                t2.setdefault(sk, []).append(idx)
+            else:
+                sk = (str(r.get("final_match_tier") or ""), str(avail))
+                t3.setdefault(sk, []).append(idx)
+        o1 = _round_robin_buckets(t1)
+        o2 = _round_robin_buckets(t2)
+        o3 = _round_robin_buckets(t3)
+        # Seed top 2 from each non-empty tier first so even small K covers all outcomes, then drain T1 -> T2 -> T3.
+        seed = []
+        seen = set()
+        for lst in (o1[:2], o2[:2], o3[:2]):
+            for idx in lst:
+                if idx not in seen:
+                    seen.add(idx)
+                    seed.append(idx)
+        for lst in (o1, o2, o3):
+            for idx in lst:
+                if idx not in seen:
+                    seen.add(idx)
+                    seed.append(idx)
+        return seed
+
+    if key in ("missed_records", "residual_missed_records"):
+        high, rest = {}, {}
+        for idx, r in enumerate(rows):
+            if not isinstance(r, dict):
+                rest.setdefault(("other",), []).append(idx)
+                continue
+            ae = as_dict(r.get("attribution_evidence"))
+            anom = as_dict(r.get("identifier_anomaly"))
+            salient = bool(
+                r.get("canonical_ref_id") in residual_ids
+                or ae.get("excluded_terms")
+                or ae.get("missing_groups")
+                or ae.get("faults")
+                or anom.get("errors")
+            )
+            sk = (str(r.get("miss_category") or ""), str(r.get("source_db") or ""), str(r.get("iteration_id") or ""))
+            (high if salient else rest).setdefault(sk, []).append(idx)
+        # Interleave high-salience strata and regular strata while guaranteeing all strata appear early
+        return _round_robin_buckets(high) + _round_robin_buckets(rest)
+
+    if key == "search_candidates":
+        buckets = {}
+        for idx, r in enumerate(rows):
+            if not isinstance(r, dict):
+                buckets.setdefault(("other",), []).append(idx)
+                continue
+            matched = bool(r.get("matched_refs"))
+            sk = (0 if matched else 1, str(r.get("source_db") or ""), str(r.get("iteration_id") or ""))
+            buckets.setdefault(sk, []).append(idx)
+        return _round_robin_buckets(buckets)
+
+    if key == "retained_reference_graph":
+        seeds, rest = {}, {}
+        for idx, r in enumerate(rows):
+            if not isinstance(r, dict):
+                rest.setdefault(("other",), []).append(idx)
+                continue
+            is_seed = bool(r.get("is_seed") or r.get("role") == "seed")
+            sk = (str(r.get("relation") or ""), str(r.get("source") or ""))
+            (seeds if is_seed else rest).setdefault(sk, []).append(idx)
+        return _round_robin_buckets(seeds) + _round_robin_buckets(rest)
+
+    buckets = {}
+    for idx, r in enumerate(rows):
+        sk = (str(as_dict(r).get("source_role") or ""), str(as_dict(r).get("asset_id") or ""))
+        buckets.setdefault(sk, []).append(idx)
+    return _round_robin_buckets(buckets)
 
 
 def compact_result_for_budget(
@@ -449,67 +688,30 @@ def compact_result_for_budget(
         orig_bytes = encoded_utf8_size(result)
     required_keys, min_items, item_req, item_props, item_closed = _collect_schema_constraints(schema)
     orig_counts = {k: len(v) for k, v in result.items() if isinstance(v, list)}
-    effective_target = max(16000, target_bytes - 750)
+    residual_ids = {
+        r.get("canonical_ref_id")
+        for r in as_list(result.get("residual_missed_records"))
+        if isinstance(r, dict) and r.get("canonical_ref_id")
+    }
+    effective_target = max(16000, target_bytes - 500)
 
     def valid(cand):
         return validate_against_contract(cand, schema, notes) == baseline_errors
 
-    def slim_internal_array(trial_obj, key):
-        rows = trial_obj.get(key)
-        if not isinstance(rows, list) or not rows:
-            return
-        req = item_req.get(key, set())
-        props = item_props.get(key, set())
-        closed = key in item_closed
-        fn = _slim_candidate_row if key == "search_candidates" else _slim_graph_item
-        trial_obj[key] = [fn(x, req, props, closed) for x in rows]
-
-    slim_specs = (
-        ("missed_records", _slim_miss_row),
-        ("reference_coverage_matrix", _slim_matrix_row),
-        ("residual_missed_records", _slim_miss_row),
-    )
-    slice_order = (
-        "search_candidates",
-        "retained_reference_graph",
-        "corrupt_records",
-        "missed_records",
-        "reference_coverage_matrix",
-        "residual_missed_records",
-    )
-
-    def prefix_slice_speculative(obj, cur_sz, order, budget):
-        for key in order:
-            if cur_sz <= budget:
-                break
-            rows = obj.get(key)
-            if not isinstance(rows, list) or not rows:
-                continue
-            lo = min(len(rows), min_items.get(key, 0))
-            if len(rows) <= lo:
-                continue
-            base_obj = dict(obj)
-            base_obj[key] = []
-            base_sz = encoded_utf8_size(base_obj)
-            row_sizes = encoded_row_sizes(rows)
-            running = base_sz + sum(row_sizes[:lo])
-            if running > budget:
-                best = lo
-            else:
-                best = lo
-                for idx in range(lo, len(rows)):
-                    if running + row_sizes[idx] > budget:
-                        break
-                    running += row_sizes[idx]
-                    best = idx + 1
-            obj[key] = rows[:best]
-            cur_sz = running if best > lo else encoded_utf8_size(obj)
-        return obj, cur_sz
+    slim_fn_map = {
+        "residual_missed_records": _slim_miss_row,
+        "reference_coverage_matrix": _slim_matrix_row,
+        "missed_records": _slim_miss_row,
+        "search_candidates": _slim_candidate_row,
+        "retained_reference_graph": _slim_graph_item,
+        "corrupt_records": _slim_corrupt_row,
+    }
 
     def attach_pointers(obj):
         tracked = (
             "search_candidates",
             "retained_reference_graph",
+            "corrupt_records",
             "missed_records",
             "reference_coverage_matrix",
             "residual_missed_records",
@@ -525,8 +727,10 @@ def compact_result_for_budget(
         if retained_counts:
             out["compaction_index"] = {
                 "compacted": True,
+                "sampling_strategy": "stratified_salience",
                 "full_result_path": "_index/result_full.json",
                 "matrix_csv_path": "reference_coverage_matrix.csv",
+                "audit_csv_path": "iteration_and_miss_audit.csv",
                 "snapshot_path": "coverage_snapshot.json",
                 "original_utf8_bytes": orig_bytes,
                 "original_counts": {k: orig_counts[k] for k in retained_counts},
@@ -534,173 +738,209 @@ def compact_result_for_budget(
             }
         return out
 
-    # Fast path: apply standard compaction pipeline speculatively and validate ONCE.
-    fast = dict(result)
-    for key in ("search_candidates", "retained_reference_graph", "corrupt_records"):
-        if key not in fast:
-            continue
-        if key not in required_keys:
-            fast.pop(key, None)
-        elif key in ("search_candidates", "retained_reference_graph"):
-            slim_internal_array(fast, key)
-    fast_sz = encoded_utf8_size(fast)
-    if fast_sz > effective_target:
-        for key, slim_fn in slim_specs:
-            rows = fast.get(key)
-            if not isinstance(rows, list) or not rows:
-                continue
-            req = item_req.get(key, set())
-            props = item_props.get(key, set())
-            closed = key in item_closed
-            fast[key] = [slim_fn(x, req, props, closed, minimal=False) for x in rows]
-            if key == "missed_records":
-                fast_sz = encoded_utf8_size(fast)
-                if fast_sz <= effective_target:
-                    break
-        else:
-            fast_sz = encoded_utf8_size(fast)
-    if fast_sz > effective_target:
-        fast, fast_sz = prefix_slice_speculative(fast, fast_sz, slice_order, effective_target)
-    if fast_sz <= effective_target:
-        fast_pt = attach_pointers(fast)
-        if encoded_utf8_size(fast_pt) <= hard_limit and valid(fast_pt):
-            return fast_pt
-
-    # Fallback granular path (handles closed schemas, extreme >500-ref budgets, or branch constraints).
-    cur = dict(result)
-    for key in ("search_candidates", "retained_reference_graph", "corrupt_records"):
-        if encoded_utf8_size(cur) <= effective_target:
-            break
-        if key not in cur:
-            continue
-        t1 = dict(cur)
-        if key not in required_keys:
-            t1.pop(key, None)
-        elif key in ("search_candidates", "retained_reference_graph"):
-            slim_internal_array(t1, key)
-        if valid(t1):
-            cur = t1
-
-    cur_size = encoded_utf8_size(cur)
-    if cur_size > effective_target:
+    def prepare_base(minimal=False, trim_summaries=False):
+        base = dict(result)
+        if trim_summaries:
+            db_sum = base.get("db_coverage_summary")
+            if isinstance(db_sum, dict) and isinstance(db_sum.get("by_db"), dict):
+                t_db = dict(db_sum)
+                t_db["by_db"] = {
+                    db_name: {
+                        fk: (fv[:12] if fk in ("covered_ref_ids", "unique_only_ref_ids") and isinstance(fv, list) else fv)
+                        for fk, fv in db_val.items()
+                    } if isinstance(db_val, dict) else db_val
+                    for db_name, db_val in db_sum["by_db"].items()
+                }
+                base["db_coverage_summary"] = t_db
+            iters = base.get("iteration_evaluations")
+            if isinstance(iters, list) and iters:
+                base["iteration_evaluations"] = [
+                    {
+                        **it,
+                        **({"added_unique_ref_ids": it["added_unique_ref_ids"][:15]} if isinstance(it.get("added_unique_ref_ids"), list) else {}),
+                        **({"hit_ref_ids": it["hit_ref_ids"][:15]} if isinstance(it.get("hit_ref_ids"), list) else {}),
+                    } if isinstance(it, dict) else it
+                    for it in iters
+                ]
         extra_keys = [
-            k for k in cur
+            k for k in base
             if k not in required_keys
             and k not in CORE_PROTECTED_KEYS
-            and k not in ("reference_coverage_matrix", "missed_records", "residual_missed_records")
+            and k not in DETAIL_ARRAY_KEYS
         ]
-        if extra_keys:
-            extra_keys.sort(key=lambda k: encoded_utf8_size(cur[k]), reverse=True)
-            for key in extra_keys:
-                if cur_size <= effective_target:
+        for ek in sorted(extra_keys, key=lambda k: encoded_utf8_size(base[k]), reverse=True):
+            if encoded_utf8_size(base[ek]) > 2048:
+                cand_rm = dict(base)
+                cand_rm.pop(ek, None)
+                if valid(cand_rm):
+                    base = cand_rm
+
+        slimmed = {}
+        orders = {}
+        for k in DETAIL_ARRAY_KEYS:
+            rows = base.get(k)
+            if not isinstance(rows, list) or not rows:
+                continue
+            req = item_req.get(k, set())
+            props = item_props.get(k, set())
+            closed = k in item_closed
+            fn = slim_fn_map[k]
+            slimmed[k] = [fn(r, req, props, closed, minimal=minimal) for r in rows]
+            orders[k] = _stratified_order(k, rows, residual_ids)
+        return base, slimmed, orders
+
+    def assemble_with_counts(base, slimmed, orders, counts_map):
+        out = dict(base)
+        for k, srows in slimmed.items():
+            cnt = counts_map[k]
+            chosen_idx = sorted(orders[k][:cnt])
+            out[k] = [srows[idx] for idx in chosen_idx]
+        return out
+
+    def allocate_stratified(base, slimmed, orders, budget, min_floor_default=3):
+        if not slimmed:
+            return dict(base), {}
+        shell = dict(base)
+        for k in slimmed:
+            shell[k] = []
+        if "compaction_index" not in required_keys and any(
+            isinstance(schema.get("properties"), dict) and schema.get("additionalProperties") is False
+            for _ in (1,)
+        ):
+            shell_sz = encoded_utf8_size(shell) + 160
+        else:
+            shell_sz = encoded_utf8_size(attach_pointers(shell))
+        avail = max(0, budget - shell_sz)
+
+        row_sizes_sal = {}
+        prefix_bytes = {}
+        floors = {}
+        for k, srows in slimmed.items():
+            sal_rows = [srows[idx] for idx in orders[k]]
+            rs = encoded_row_sizes(sal_rows)
+            row_sizes_sal[k] = rs
+            pb = [0]
+            acc_b = 0
+            for sz in rs:
+                acc_b += sz
+                pb.append(acc_b)
+            prefix_bytes[k] = pb
+            floors[k] = min(len(srows), max(min_items.get(k, 0), min_floor_default))
+
+        def max_k_for_bytes(k, byte_cap, lo):
+            pb = prefix_bytes[k]
+            best = lo
+            for idx in range(lo, len(pb)):
+                if pb[idx] <= byte_cap:
+                    best = idx
+                else:
                     break
-                if encoded_utf8_size(cur[key]) <= 2048:
-                    continue
-                t1 = dict(cur)
-                t1.pop(key, None)
-                if valid(t1):
-                    cur = t1
-                    cur_size = encoded_utf8_size(cur)
+            return best
 
-    for key, slim_fn in slim_specs:
-        if cur_size <= effective_target:
-            break
-        rows = cur.get(key)
-        if not isinstance(rows, list) or not rows:
-            continue
-        req = item_req.get(key, set())
-        props = item_props.get(key, set())
-        closed = key in item_closed
-        t1 = dict(cur)
-        t1[key] = [slim_fn(x, req, props, closed, minimal=False) for x in rows]
-        if valid(t1):
-            cur = t1
-            cur_size = encoded_utf8_size(cur)
+        counts = dict(floors)
+        used_floor = sum(prefix_bytes[k][floors[k]] for k in slimmed)
+        rem = max(0, avail - used_floor)
 
-    def prefix_slice(order, budget):
-        nonlocal cur, cur_size
-        for key in order:
-            if cur_size <= budget:
+        # Priority 1: preserve residual_missed_records, retained_reference_graph, corrupt_records as fully as possible
+        prio_caps = {
+            "residual_missed_records": 0.45,
+            "retained_reference_graph": 0.10,
+            "corrupt_records": 0.10,
+        }
+        for k, cap_frac in prio_caps.items():
+            if k not in slimmed:
+                continue
+            fl = counts[k]
+            fl_b = prefix_bytes[k][fl]
+            cap_b = fl_b + int(rem * cap_frac)
+            best = max_k_for_bytes(k, min(cap_b, prefix_bytes[k][-1]), fl)
+            extra_used = max(0, prefix_bytes[k][best] - fl_b)
+            counts[k] = best
+            rem = max(0, rem - extra_used)
+
+        # Priority 2: water-filling fair-share across large detail arrays (never zeroing any!)
+        weights = {
+            "reference_coverage_matrix": 0.42,
+            "missed_records": 0.35,
+            "search_candidates": 0.23,
+        }
+        active = [k for k in ("reference_coverage_matrix", "missed_records", "search_candidates") if k in slimmed]
+        while active and rem > 0:
+            w_sum = sum(weights[k] for k in active)
+            progressed = False
+            next_active = []
+            spent_round = 0
+            for k in active:
+                cur_k = counts[k]
+                cur_b = prefix_bytes[k][cur_k]
+                share = int(rem * (weights[k] / w_sum))
+                best = max_k_for_bytes(k, cur_b + share, cur_k)
+                if best > cur_k:
+                    progressed = True
+                spent_round += max(0, prefix_bytes[k][best] - cur_b)
+                counts[k] = best
+                if best < len(slimmed[k]):
+                    next_active.append(k)
+            rem = max(0, rem - spent_round)
+            active = next_active
+            if not progressed:
                 break
-            rows = cur.get(key)
-            if not isinstance(rows, list) or not rows:
-                continue
-            lo = min(len(rows), min_items.get(key, 0))
-            if len(rows) <= lo:
-                continue
-            base_obj = dict(cur)
-            base_obj[key] = []
-            base_sz = encoded_utf8_size(base_obj)
-            row_sizes = encoded_row_sizes(rows)
-            running = base_sz + sum(row_sizes[:lo])
-            if running > budget:
-                best = lo
-            else:
-                best = lo
-                for idx in range(lo, len(rows)):
-                    if running + row_sizes[idx] > budget:
-                        break
-                    running += row_sizes[idx]
-                    best = idx + 1
-            for cand_k in (best, lo):
-                t1 = dict(cur)
-                t1[key] = rows[:cand_k]
-                if valid(t1):
-                    cur = t1
-                    cur_size = encoded_utf8_size(cur)
+
+        # Top up any remaining bytes round-robin across unsaturated arrays
+        if rem > 0:
+            unsat = [k for k in slimmed if counts[k] < len(slimmed[k])]
+            while unsat and rem > 0:
+                changed = False
+                still = []
+                for k in unsat:
+                    cur_k = counts[k]
+                    if cur_k < len(slimmed[k]):
+                        step_cost = row_sizes_sal[k][cur_k]
+                        if step_cost <= rem:
+                            counts[k] = cur_k + 1
+                            rem -= step_cost
+                            changed = True
+                    if counts[k] < len(slimmed[k]):
+                        still.append(k)
+                unsat = still
+                if not changed:
                     break
 
-    prefix_slice(slice_order, effective_target)
+        cand = assemble_with_counts(base, slimmed, orders, counts)
+        return cand, counts
 
-    if cur_size > effective_target:
-        db_sum = cur.get("db_coverage_summary")
-        if isinstance(db_sum, dict) and isinstance(db_sum.get("by_db"), dict):
-            trial = dict(cur)
-            trial_db = dict(db_sum)
-            trial_db["by_db"] = {
-                db_name: {
-                    fk: fv for fk, fv in db_val.items()
-                    if fk not in ("covered_ref_ids", "unique_only_ref_ids")
-                } if isinstance(db_val, dict) else db_val
-                for db_name, db_val in db_sum["by_db"].items()
-            }
-            trial["db_coverage_summary"] = trial_db
-            if valid(trial):
-                cur = trial
-                cur_size = encoded_utf8_size(cur)
+    # Try pass 1: minimal=False, full summaries
+    best_cand = None
+    best_counts = None
+    for minimal, trim_sum, floor_def in (
+        (False, orig_bytes > 150000, 3),
+        (False, True, 3),
+        (True, True, 2),
+        (True, True, 1),
+    ):
+        base, slimmed, orders = prepare_base(minimal=minimal, trim_summaries=trim_sum)
+        full_slim = assemble_with_counts(base, slimmed, orders, {k: len(v) for k, v in slimmed.items()})
+        if encoded_utf8_size(full_slim) <= effective_target and valid(full_slim):
+            best_cand = full_slim
+            best_counts = {k: len(v) for k, v in slimmed.items()}
+            break
+        cand, counts = allocate_stratified(base, slimmed, orders, effective_target, min_floor_default=floor_def)
+        if valid(cand):
+            best_cand = cand
+            best_counts = counts
+            if encoded_utf8_size(cand) <= effective_target:
+                break
+        elif best_cand is None:
+            best_cand = cand
+            best_counts = counts
 
-    if cur_size > effective_target:
-        iters = cur.get("iteration_evaluations")
-        if isinstance(iters, list) and iters:
-            trial = dict(cur)
-            trial["iteration_evaluations"] = [
-                {
-                    **it,
-                    "added_unique_ref_ids": it["added_unique_ref_ids"][:20],
-                } if isinstance(it, dict) and isinstance(it.get("added_unique_ref_ids"), list) else it
-                for it in iters
-            ]
-            if valid(trial):
-                cur = trial
-                cur_size = encoded_utf8_size(cur)
+    cur = best_cand if best_cand is not None else dict(result)
+    # Recompute orders/slimmed matching the winning pass if safety trim is needed
+    cur_size = encoded_utf8_size(cur)
 
-    if cur_size > effective_target:
-        t_min = dict(cur)
-        for key, slim_fn in slim_specs:
-            rows = t_min.get(key)
-            if not isinstance(rows, list) or not rows:
-                continue
-            req = item_req.get(key, set())
-            props = item_props.get(key, set())
-            closed = key in item_closed
-            t_min[key] = [slim_fn(x, req, props, closed, minimal=True) for x in rows]
-        if valid(t_min):
-            cur = t_min
-            cur_size = encoded_utf8_size(cur)
-        prefix_slice(slice_order, effective_target)
-
+    # Attach pointers & compaction_index if schema-valid and within hard_limit
     trial_e = attach_pointers(cur)
-    if trial_e != cur and encoded_utf8_size(trial_e) <= hard_limit and valid(trial_e):
+    if encoded_utf8_size(trial_e) <= hard_limit and valid(trial_e):
         cur = trial_e
         cur_size = encoded_utf8_size(cur)
     else:
@@ -717,17 +957,41 @@ def compact_result_for_budget(
                 cur = t_i
                 cur_size = encoded_utf8_size(cur)
 
-    if cur_size > hard_limit:
-        if "compaction_index" in cur and "compaction_index" not in required_keys:
-            t1 = dict(cur)
-            t1.pop("compaction_index", None)
-            if valid(t1):
-                cur = t1
-                cur_size = encoded_utf8_size(cur)
-        if cur_size > hard_limit:
-            prefix_slice(slice_order, hard_limit)
+    # Final hard-limit safety trim: never drop any non-empty array to 0 unless physically forced
+    while cur_size > hard_limit:
+        candidates_k = [
+            k for k in DETAIL_ARRAY_KEYS
+            if isinstance(cur.get(k), list) and len(cur[k]) > max(min_items.get(k, 0), 1)
+        ]
+        if not candidates_k:
+            candidates_k = [
+                k for k in DETAIL_ARRAY_KEYS
+                if isinstance(cur.get(k), list) and len(cur[k]) > min_items.get(k, 0)
+            ]
+        if not candidates_k:
+            if "compaction_index" in cur and "compaction_index" not in required_keys:
+                t1 = dict(cur)
+                t1.pop("compaction_index", None)
+                if valid(t1):
+                    cur = t1
+                    cur_size = encoded_utf8_size(cur)
+                    continue
+            break
+        k_drop = max(candidates_k, key=lambda k: encoded_utf8_size(cur[k]))
+        t1 = dict(cur)
+        t1[k_drop] = list(cur[k_drop][:-1])
+        if valid(t1):
+            cur = t1
+            if isinstance(cur.get("compaction_index"), dict):
+                rc = as_dict(cur["compaction_index"].get("retained_counts"))
+                if k_drop in rc:
+                    rc[k_drop] = len(cur[k_drop])
+            cur_size = encoded_utf8_size(cur)
+        else:
+            break
 
     return cur
+
 
 def _write_full_result_index(o, full_result, full_bytes=None):
     idx_dir = o / "_index"

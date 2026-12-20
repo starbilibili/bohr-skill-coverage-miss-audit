@@ -339,24 +339,49 @@ def verify_coverage_numbers(value, r, tables=None):
                     and int(m[1]) not in allowed_n
                 ):
                     errors.append(m[0])
-        for clause in clauses(s):
-            if not _GAIN.search(clause):
-                continue
-            targets = [
-                x
-                for x in rounds
-                if any(
-                    _label_rx(label).search(clause)
-                    for label in [x["iteration_id"], *many(x.get("query_id"))]
-                )
-            ]
-            overall = re.search(r"总体|整体|全局|累计|总计|\boverall\b", clause, re.I)
-            bad = any(x["iteration_verdict"] == "no_marginal_gain" for x in (targets or rounds))
-            for m in _GAIN.finditer(clause):
-                if negated(clause[: m.start()]):
+        for big_clause in clauses(s):
+            raw_parts = re.split(r"[，,]|(?<![a-z0-9_])(?=iter_?\d+)", big_clause, flags=re.I)
+            merged_parts = []
+            for rp in raw_parts:
+                if merged_parts and re.match(r"^iter_?\d+", rp.strip(), re.I) and re.search(r"(?:相比|对比|不同于|而非|较|比|与|unlike|versus|vs\.?|compared\s+(?:to|with))\s*$", merged_parts[-1], re.I):
+                    merged_parts[-1] = merged_parts[-1] + rp
+                else:
+                    merged_parts.append(rp)
+            for clause in merged_parts:
+                if not clause.strip() or not _GAIN.search(clause):
                     continue
-                if not c.get("total_added_unique_hits_count") or (bad and (targets or not overall)):
-                    errors.append("unsupported gain " + m[0])
+                targets = [
+                    x
+                    for x in rounds
+                    if any(
+                        _label_rx(label).search(clause)
+                        for label in [x["iteration_id"], *many(x.get("query_id"))]
+                    )
+                ]
+                primary_targets = list(targets)
+                if len(targets) > 1 and any(x["iteration_verdict"] != "no_marginal_gain" for x in targets):
+                    non_contrasted = []
+                    for x in targets:
+                        labels = [x["iteration_id"], *many(x.get("query_id"))]
+                        contrasted = False
+                        for lb in labels:
+                            lm = _label_rx(lb).search(clause)
+                            if lm and (
+                                re.search(r"(?:相比|对比|不同于|而非|unlike|versus|vs\.?|compared\s+(?:to|with)|whereas)\s*$", clause[:lm.start()], re.I)
+                                or re.match(r"\s*(?:空转|零净增|无净增|no_marginal_gain|spin)", clause[lm.end():], re.I)
+                            ):
+                                contrasted = True
+                        if not contrasted:
+                            non_contrasted.append(x)
+                    if non_contrasted:
+                        primary_targets = non_contrasted
+                overall = re.search(r"总体|整体|全局|累计|总计|最终|终态|\b(?:overall|cumulative|final)\b", clause, re.I)
+                bad = any(x["iteration_verdict"] == "no_marginal_gain" for x in (primary_targets or rounds))
+                for m in _GAIN.finditer(clause):
+                    if negated(clause[: m.start()]):
+                        continue
+                    if not c.get("total_added_unique_hits_count") or (bad and (primary_targets or not overall)):
+                        errors.append("unsupported gain " + m[0])
     return errors
 
 
@@ -670,11 +695,22 @@ def reconcile_with_accumulator(w, payload, acc=None, draft_path=None, *, inv=Non
                                   f"{anchor} belongs to another record", path=f"$.{grp_name}[{idx}]")
             pe = overclaim_scan(x) + verify_coverage_numbers(x, r, inv["tables"])
             if pe:
+                spin_iters = [x["iteration_id"] for x in r.get("iteration_evaluations", []) if x.get("iteration_verdict") == "no_marginal_gain"]
+                gain_iters = [x["iteration_id"] for x in r.get("iteration_evaluations", []) if x.get("iteration_verdict") == "effective_gain"]
+                cs_h = r.get("conservation_summary", {})
                 local_acc.add(
                     "ASSERTION_UNSAFE_PROSE",
                     f"unsafe prose {pe[:4]}",
                     path=f"$.{grp_name}[{idx}]",
-                    fix_hint="Use exact conservation numbers and remove overclaim/unsupported gain.",
+                    fix_hint=(
+                        "Align counts (eligible=" + str(cs_h.get("eligible_reference_count"))
+                        + ", baseline=" + str(cs_h.get("baseline_hits_count"))
+                        + ", final=" + str(cs_h.get("final_hits_count"))
+                        + ", residual=" + str(cs_h.get("residual_missed_count"))
+                        + ", added=" + str(cs_h.get("total_added_unique_hits_count"))
+                        + "); separate spinning rounds " + str(spin_iters)
+                        + " from effective_gain rounds " + str(gain_iters) + " with semicolons."
+                    ),
                 )
 
     claim_ids = [x.get("claim_id") for x in claims if isinstance(x, dict)]
