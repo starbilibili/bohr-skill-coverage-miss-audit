@@ -24,7 +24,7 @@ description: Audits source-bound literature retrieval against independent known 
 超 72 KB 大案例自动保真压缩 `$O/result.json <= 72 KB`。
 终答依 `status` / `run-auto` 的 `brief_preview`（`<= 400` tok）与交付路径。
 
-首行自举路径并设 `R="$S/scripts/skill_runner.py"`：
+首行用本案实际路径设 `S/I/W/O`（已给定路径时直接赋值，勿照抄 `/skills/...` 兜底）并设 `R`：
 
 ```sh
 S="${S:-${SKILL_DIR:-/skills/weekly-skill}}" I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${O:-${OUTPUT_DIR:-/app/output}}"; export S I W O
