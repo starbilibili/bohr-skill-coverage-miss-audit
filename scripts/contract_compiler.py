@@ -1014,7 +1014,9 @@ def _write_full_result_index(o, full_result, full_bytes=None):
 
 def compile_batch(w, opts, *, inv=None, full_out=None):
     inv = inv or inventory(w)
-    case = json.loads(decode(readable(Path(inv["input"]) / inv["case_path"]).read_bytes())[0])
+    ext_map = (inv.get("scan_scope") or {}).get("ext_controls") or {}
+    case_rel_eff = ext_map.get(inv["case_path"], inv["case_path"])
+    case = json.loads(decode(readable((Path(inv["input"]) / case_rel_eff).resolve() if inv["case_path"] in ext_map else Path(inv["input"]) / inv["case_path"]).read_bytes())[0])
     schema, notes = contract(case)
     draft = readable(w / safe(opts["draft"])).read_text("utf8") if opts["draft"] else ""
     r = reconcile_with_accumulator(
@@ -1141,9 +1143,11 @@ def main():
     w = a.work
     inv = inventory(w)
     o = Path(inv["output"])
+    ext_map = (inv.get("scan_scope") or {}).get("ext_controls") or {}
+    case_path_eff = (Path(inv["input"]) / ext_map[inv["case_path"]]).resolve() if inv["case_path"] in ext_map else (Path(inv["input"]) / inv["case_path"])
     require(
         (not a.output or a.output == o)
-        and (not a.case or a.case.resolve() == Path(inv["input"]) / inv["case_path"]),
+        and (not a.case or a.case.resolve() == case_path_eff),
         "batch mismatch",
     )
     optional = []
@@ -1170,7 +1174,7 @@ def main():
     encoded = write_canonical(w / "candidate.json", c)
     if c["errors"]:
         schema, _ = contract(
-            json.loads(decode(readable(Path(inv["input"]) / inv["case_path"]).read_bytes())[0])
+            json.loads(decode(readable(case_path_eff).read_bytes())[0])
         )
     write(
         o / "result.json",

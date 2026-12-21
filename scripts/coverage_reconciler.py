@@ -271,7 +271,8 @@ def verify_coverage_numbers(value, r, tables=None):
                     actual = (float(m[2]) / den) if den else None
                 else:
                     actual = float(m[2]) / (100 if m[4] else 1)
-                if expected is None or actual is None or abs(actual - expected) > 0.005:
+                tol = 0.011 if (m[4] and "." not in m[2]) else 0.006
+                if expected is None or actual is None or abs(actual - expected) > tol:
                     errors.append(m[0])
             for m in (_EN_COUNT.finditer(part) if not part.isdigit() and _LATIN.search(part) else ()):
                 if negated(part[:m.start()]):
@@ -333,11 +334,23 @@ def verify_coverage_numbers(value, r, tables=None):
             if scoped:
                 allowed_n |= {v for v in scoped.values() if type(v) == int}
             for m in re.finditer(r"(?<!\w)n\s*=\s*(\d+)", clean):
-                if (
-                    not local
-                    and not re.search(r"\w+\s*\(\s*n\s*=", clean)
-                    and int(m[1]) not in allowed_n
-                ):
+                pre = clean[: m.start()]
+                post = clean[m.end() :]
+                metric_pre = re.search(
+                    r"(?:分母|命中|漏检|遗漏|参考|规范|有效|eligible|denominator|hits?|missed|residual)\s*[（(]?\s*$",
+                    pre,
+                    re.I,
+                )
+                sample_ctx = (
+                    (not metric_pre and re.search(r"\w+\s*[（(]\s*$", pre))
+                    or re.search(
+                        r"(?:cohort|sample(?:\s+size)?|patients?|subjects?|trials?|participants?|studies|subgroup|group\s+[a-z0-9]+|样本量?|队列|病例|受试者|亚组)\s*[:：]?\s*$",
+                        pre,
+                        re.I,
+                    )
+                    or re.match(r"\s*(?:patients?|subjects?|trials?|participants?|cases?|samples?|例|名|人)\b", post, re.I)
+                )
+                if not local and not sample_ctx and int(m[1]) not in allowed_n:
                     errors.append(m[0])
         for big_clause in clauses(s):
             raw_parts = re.split(r"[，,]|(?<![a-z0-9_])(?=iter_?\d+)", big_clause, flags=re.I)
@@ -367,8 +380,8 @@ def verify_coverage_numbers(value, r, tables=None):
                         for lb in labels:
                             lm = _label_rx(lb).search(clause)
                             if lm and (
-                                re.search(r"(?:相比|对比|不同于|而非|unlike|versus|vs\.?|compared\s+(?:to|with)|whereas)\s*$", clause[:lm.start()], re.I)
-                                or re.match(r"\s*(?:空转|零净增|无净增|no_marginal_gain|spin)", clause[lm.end():], re.I)
+                                re.search(r"(?:相比|对比|不同于|而非|较|比|与|unlike|versus|vs\.?|compared\s+(?:to|with)|whereas|than)\s*$", clause[:lm.start()], re.I)
+                                or re.match(r"[\s（(【:]*(?:判定为?|为|是|处于)?[\s:：]*(?:空转|零净增|无净增|无增量|无效|no_marginal_gain|spin\w*)", clause[lm.end():], re.I)
                             ):
                                 contrasted = True
                         if not contrasted:

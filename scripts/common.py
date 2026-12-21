@@ -914,11 +914,147 @@ def is_correction(kind, title):
 
 
 # END PORTABLE
-def scan(i, exclude):
+MATERIALS_KEYS = (
+    "materials_dir", "materials_root", "corpus_dir", "corpus_root",
+    "documents_dir", "docs_dir", "data_dir", "data_root",
+    "source_dir", "source_root", "sources_dir",
+)
+CONTROL_DIRS = {
+    "work", "output", "_work", "_output", ".git", "__pycache__",
+    ".pytest_cache", ".mypy_cache", "node_modules",
+}
+CONTROL_FILES = {
+    ".ds_store", "thumbs.db", "rubric.json", "grading_rubric.json",
+    "answer_key.json", "expected_result.json", "expected_output.json",
+}
+
+
+def resolve_input_scope(input_base, case_path=None, task_path=None):
+    input_base = absolute(input_base)
+    exp_case = absolute(case_path) if case_path else None
+    if exp_case and exp_case.is_file():
+        c = exp_case
+    elif (input_base / "case.json").is_file():
+        c = input_base / "case.json"
+    elif input_base.parent != input_base and (input_base.parent / "case.json").is_file():
+        c = input_base.parent / "case.json"
+    else:
+        c = exp_case or (input_base / "case.json")
+
+    exp_task = absolute(task_path) if task_path else None
+    if exp_task and exp_task.is_file():
+        t = exp_task
+    elif (input_base / "task.md").is_file():
+        t = input_base / "task.md"
+    elif c.parent != input_base and (c.parent / "task.md").is_file():
+        t = c.parent / "task.md"
+    else:
+        t = exp_task or (input_base / "task.md")
+
+    case_obj = None
+    if c.is_file():
+        try:
+            loaded = json.loads(decode(readable(c).read_bytes())[0])
+            if isinstance(loaded, dict):
+                case_obj = loaded
+        except Exception:
+            case_obj = None
+
+    allowed = [input_base]
+    if c.parent not in allowed:
+        allowed.append(c.parent)
+
+    def _within(cand):
+        return any(cand.is_relative_to(b) for b in allowed)
+
+    mat_root = None
+    warnings = []
+    declared_rels = set()
+    if case_obj:
+        for key in ("assets", "resources", "files", "documents", "reference_set_files", "search_result_files"):
+            val = case_obj.get(key)
+            for x in (val if isinstance(val, list) else [val] if val is not None else []):
+                name = (
+                    (x.get("path") or x.get("file") or x.get("filename"))
+                    if isinstance(x, dict) else (x if isinstance(x, str) else "")
+                )
+                if name:
+                    declared_rels.add(str(name).removeprefix("/input/").lstrip("./"))
+        containers = [case_obj] + [
+            case_obj[k] for k in ("input", "paths", "inputs") if isinstance(case_obj.get(k), dict)
+        ]
+        for container in containers:
+            for key in MATERIALS_KEYS:
+                val = container.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                cand = Path(val.strip())
+                opts = [cand] if cand.is_absolute() else [c.parent / cand, input_base / cand]
+                for opt in opts:
+                    try:
+                        res = opt.resolve()
+                    except OSError:
+                        continue
+                    if not _within(res) or not res.is_relative_to(input_base):
+                        if not _within(res):
+                            warnings.append(f"out_of_bounds_materials_path:{key}={val}")
+                        continue
+                    if res.is_dir():
+                        mat_root = res
+                        break
+                if mat_root is not None:
+                    break
+                warnings.append(f"declared_materials_missing:{key}={val}")
+            if mat_root is not None:
+                break
+
+    if mat_root is None:
+        mat_root = input_base
+    mat_rel = mat_root.relative_to(input_base).as_posix()
+    return {
+        "input_base": input_base,
+        "case_path": c,
+        "task_path": t,
+        "materials_root": mat_root,
+        "materials_rel": mat_rel,
+        "declared_rels": sorted(declared_rels),
+        "warnings": warnings,
+    }
+
+
+def scan(i, exclude, scope=None):
+    scope = scope or {}
+    mat_rel = scope.get("materials_rel") or "."
+    declared_rels = set(scope.get("declared_rels") or ())
+    keep_controls = set(scope.get("keep_controls") or ())
+    ext_controls = scope.get("ext_controls") or {}
+    exclude_set = set(exclude or ())
+    skip_controls = bool(scope.get("isolate_controls", True))
+
+    def _in_scope(rel, is_dir=False):
+        if mat_rel == ".":
+            return True
+        if rel in keep_controls or rel in declared_rels:
+            return True
+        if rel == mat_rel or rel.startswith(mat_rel + "/"):
+            return True
+        if is_dir and (mat_rel + "/").startswith(rel + "/"):
+            return True
+        return False
+
     def visit(p):
         for f in sorted(p.iterdir()):
             rel = f.relative_to(i).as_posix()
-            if rel in exclude:
+            if rel in exclude_set:
+                continue
+            fname_low = f.name.lower()
+            is_d = f.is_dir() and not f.is_symlink()
+            if skip_controls and rel not in declared_rels and rel not in keep_controls:
+                if is_d and fname_low in CONTROL_DIRS:
+                    continue
+                if not is_d and not f.is_symlink() and fname_low in CONTROL_FILES:
+                    continue
+            if not _in_scope(rel, is_dir=is_d):
                 continue
             if f.is_symlink():
                 try:
@@ -944,7 +1080,17 @@ def scan(i, exclude):
                     result = dict(issue="file_unreadable")
                 yield rel, result
 
-    return dict(visit(i))
+    out = dict(visit(i))
+    for rel, rel_or_abs in sorted(ext_controls.items()):
+        if rel in exclude_set:
+            continue
+        ep = Path(rel_or_abs) if Path(rel_or_abs).is_absolute() else (i / rel_or_abs).resolve()
+        if ep.is_file():
+            try:
+                out[rel] = dict(sha256=sha(ep))
+            except (OSError, ValueError):
+                out[rel] = dict(issue="file_unreadable")
+    return out
 
 
 class _Pattern:

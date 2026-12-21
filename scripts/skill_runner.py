@@ -1,7 +1,9 @@
 """S23 single-entry stateless runner: Card A harness + search coverage & miss audit adapter."""
 
 import argparse
+import contextlib
 import datetime
+import io
 import json
 import os
 import re
@@ -38,6 +40,7 @@ from common import (
     quote_in_text,
     read_trace,
     readable,
+    resolve_input_scope,
     separate,
     set_batch_roots,
     sha,
@@ -105,9 +108,10 @@ def _resolve(args):
     set_batch_roots(work, inp, out, ROOT)
     case_raw = getattr(args, "case", None)
     task_raw = getattr(args, "task", None)
-    case = Path(case_raw).resolve() if isinstance(case_raw, (str, Path)) else inp / "case.json"
-    task = Path(task_raw).resolve() if isinstance(task_raw, (str, Path)) else inp / "task.md"
-    return dict(w=work, i=inp, o=out, case=case, task=task, mgr=mgr)
+    case_arg = case_raw if isinstance(case_raw, (str, Path)) else None
+    task_arg = task_raw if isinstance(task_raw, (str, Path)) else None
+    scope_info = resolve_input_scope(inp, case_arg, task_arg)
+    return dict(w=work, i=inp, o=out, case=scope_info["case_path"], task=scope_info["task_path"], mgr=mgr)
 
 
 def _redact(ctx, argv):
@@ -320,7 +324,7 @@ def _norm_boolean_expr(expr):
     return s.strip()
 
 
-def _parse_metadata_hints(text, known_dbs):
+def _parse_metadata_hints(text, known_dbs, *, field_cell=False):
     dbs = []
     for db in known_dbs:
         if re.search(r"(?<![a-z0-9_])" + re.escape(db) + r"(?![a-z0-9_])", text, re.I):
@@ -329,25 +333,39 @@ def _parse_metadata_hints(text, known_dbs):
         (r"\bweb\s+of\s+science\b|\bwos\b", "wos"),
         (r"\bpubmed\b|\bmedline\b", "pubmed"),
         (r"\bscopus\b", "scopus_bib"),
-        (r"\beurope\s*pmc\b|\beuropepmc\b", "europepmc"),
+        (r"\beurope\s*pmc\b|\beuropepmc\b|\bepmc\b", "europepmc"),
         (r"\bcrossref\b", "crossref"),
         (r"\bopenalex\b", "openalex"),
+        (r"\bembase\b", "embase"),
+        (r"\bcochrane\b", "cochrane"),
+        (r"\barxiv\b", "arxiv"),
+        (r"\blocal_doc\b", "local_doc"),
     ):
-        if re.search(alias, text, re.I) and canon not in dbs:
+        if re.search(alias, text, re.I):
             matched = next((kd for kd in known_dbs if canon in kd or kd in canon), canon)
             if matched not in dbs:
                 dbs.append(matched)
 
     fields = None
-    m_tf = re.search(r"target_fields\s*=\s*\[([^\]]+)\]", text, re.I)
+    m_tf = re.search(r"(?:target_)?fields?\s*[:=]\s*\[([^\]]+)\]", text, re.I)
     if m_tf:
         fields = [x.strip(" \x27\"") for x in m_tf.group(1).split(",") if x.strip(" \x27\"")]
-    elif re.search(r"title_abstract|title\s*(?:and|/|&)\s*abstract|\bTIAB\b|TITLE-ABS-KEY|\[tiab\]|标题\s*[与和/]\s*摘要", text, re.I):
+    elif re.search(r"title_abstract|title\s*(?:and|\+|/|&)\s*abstract|\bTIAB\b|TITLE-ABS(?:-KEY)?|\[tiab\]|标题\s*[与和/+]\s*摘要|主题", text, re.I):
         fields = ["title_abstract"]
     elif re.search(r"\ball_fields\b|full\s*text|全文", text, re.I):
         fields = ["all_fields"]
-    elif re.search(r"(?:target_fields\s*[:=]\s*\[?\s*title\b|\btitle\s*only\b|\[ti\]|仅标题)", text, re.I):
+    elif re.search(r"(?:(?:target_)?fields?\s*[:=]\s*\[?\s*title\b|\btitle\s*only\b|\[ti\]|仅标题|篇名)", text, re.I):
         fields = ["title"]
+    elif field_cell:
+        cell_low = text.strip().lower()
+        if cell_low in ("title", "ti", "标题", "篇名"):
+            fields = ["title"]
+        elif cell_low in ("abstract", "ab", "摘要"):
+            fields = ["abstract"]
+        elif cell_low in ("all", "all_fields", "fulltext", "全文"):
+            fields = ["all_fields"]
+        elif cell_low:
+            fields = ["title_abstract"]
 
     dw = None
     m_dw = re.search(r"(\d{4}-\d{2}-\d{2})\s*(?:\.\.|to|[-–—]|至)\s*(\d{4}-\d{2}-\d{2})", text, re.I)
@@ -357,6 +375,13 @@ def _parse_metadata_hints(text, known_dbs):
         m_yr = re.search(r"(?:from|between|date_window\s*[:=]|published)?\s*\b((?:19|20)\d{2})\b\s*(?:\.\.|to|and|[-–—]|至)\s*\b((?:19|20)\d{2})\b", text, re.I)
         if m_yr:
             dw = {"start_date": f"{m_yr.group(1)}-01-01", "end_date": f"{m_yr.group(2)}-12-31"}
+        else:
+            m_after = re.search(r"(?:since|after|from|>=)\s*(?:(\d{4}-\d{2}-\d{2})|\b((?:19|20)\d{2})\b)", text, re.I)
+            m_before = re.search(r"(?:until|before|<=)\s*(?:(\d{4}-\d{2}-\d{2})|\b((?:19|20)\d{2})\b)", text, re.I)
+            if m_after or m_before:
+                sd = (m_after.group(1) or f"{m_after.group(2)}-01-01") if m_after else None
+                ed = (m_before.group(1) or f"{m_before.group(2)}-12-31") if m_before else None
+                dw = {"start_date": sd, "end_date": ed}
     return dbs, fields, dw
 
 
@@ -369,7 +394,7 @@ def _parse_simple_yaml_queries(text):
         if not s or s.startswith("#"):
             continue
         if s.startswith("- "):
-            if cur and (cur.get("boolean_expression") or cur.get("query")):
+            if cur and (cur.get("boolean_expression") or cur.get("query") or cur.get("search_string")):
                 items.append(cur)
             cur = {}
             s = s[2:].strip()
@@ -381,8 +406,11 @@ def _parse_simple_yaml_queries(text):
                 cur[k] = [x.strip(" \x27\"") for x in v[1:-1].split(",") if x.strip(" \x27\"")]
             else:
                 cur[k] = v
-    if cur and (cur.get("boolean_expression") or cur.get("query")):
+    if cur and (cur.get("boolean_expression") or cur.get("query") or cur.get("search_string")):
         items.append(cur)
+    for it in items:
+        if not isinstance(it.get("date_window"), dict) and (it.get("start_date") or it.get("end_date")):
+            it["date_window"] = {"start_date": it.get("start_date") or None, "end_date": it.get("end_date") or None}
     return items
 
 
@@ -491,28 +519,37 @@ def _infer_protocol_queries(inv, case_obj, ev):
         return queries
 
     seen_qids = set()
+
+    def _next_qid():
+        k = len(queries)
+        while f"Q{k}" in seen_qids:
+            k += 1
+        return f"Q{k}"
     for tbl in inv.get("tables", []):
         rows = tbl.get("rows") or []
         if not rows or not isinstance(rows[0], dict):
             continue
         cols = {re.sub(r"[\s-]+", "_", str(k).lower().strip()): k for k in rows[0]}
-        expr_col = next((cols[c] for c in ("boolean_expression", "query", "search_string", "query_string") if c in cols), None)
+        expr_col = next((cols[c] for c in ("boolean_expression", "query", "search_string", "query_string", "search_query", "expression", "boolean", "检索式", "查询式", "检索表达") if c in cols), None)
         if not expr_col:
             continue
-        qid_col = next((cols[c] for c in ("query_id", "id", "qid") if c in cols), None)
-        it_col = next((cols[c] for c in ("iteration_id", "iteration", "round", "batch") if c in cols), None)
-        db_col = next((cols[c] for c in ("source_dbs", "source_db", "databases", "database") if c in cols), None)
-        fld_col = next((cols[c] for c in ("target_fields", "fields", "field") if c in cols), None)
-        dw_col = next((cols[c] for c in ("date_window", "dates", "window") if c in cols), None)
+        qid_col = next((cols[c] for c in ("query_id", "id", "qid", "query_no", "查询编号", "检索编号") if c in cols), None)
+        it_col = next((cols[c] for c in ("iteration_id", "iteration", "round", "batch", "stage", "phase", "轮次", "迭代") if c in cols), None)
+        db_col = next((cols[c] for c in ("source_dbs", "source_db", "databases", "database", "dbs", "db", "source", "sources", "数据库", "来源库") if c in cols), None)
+        fld_col = next((cols[c] for c in ("target_fields", "target_field", "fields", "field", "search_fields", "search_field", "目标字段", "检索字段", "字段") if c in cols), None)
+        dw_col = next((cols[c] for c in ("date_window", "date_range", "dates", "window", "time_window", "period", "years", "日期窗口", "时间窗", "年份") if c in cols), None)
         for row in rows:
             expr_raw = str(row.get(expr_col) or "").strip()
             if not expr_raw:
                 continue
-            qid = str(row.get(qid_col) or f"Q{len(queries)}").strip() if qid_col else f"Q{len(queries)}"
+            qid = str(row.get(qid_col) or "").strip() if qid_col else ""
+            if not qid:
+                qid = _next_qid()
             if qid in seen_qids:
                 continue
-            meta_txt = " ".join(str(row.get(c) or "") for c in (db_col, fld_col, dw_col) if c)
-            dbs, flds, dw = _parse_metadata_hints(meta_txt, all_dbs)
+            meta_txt = " ".join(str(row.get(c) or "") for c in (db_col, dw_col) if c)
+            dbs, _, dw = _parse_metadata_hints(meta_txt, all_dbs)
+            flds = _parse_metadata_hints(str(row.get(fld_col) or ""), all_dbs, field_cell=True)[1] if fld_col else None
             raw_q = {
                 "query_id": qid,
                 "iteration_id": row.get(it_col) if it_col else f"iter_{len(queries)}",
@@ -549,12 +586,12 @@ def _infer_protocol_queries(inv, case_obj, ev):
                         cand_items.extend(parsed)
                 except Exception:
                     pass
-            if not cand_items and (rel_lower.endswith((".yaml", ".yml")) or "boolean_expression:" in txt_b):
+            if not cand_items and (rel_lower.endswith((".yaml", ".yml")) or "```yaml" in txt_b or "```yml" in txt_b or any(k in txt_b for k in ("boolean_expression:", "search_string:", "query:"))):
                 cand_items.extend(_parse_simple_yaml_queries(txt_b))
             for item in cand_items:
                 if not isinstance(item, dict):
                     continue
-                qid = str(item.get("query_id") or f"Q{len(queries)}").strip()
+                qid = str(item.get("query_id") or "").strip() or _next_qid()
                 if qid in seen_qids:
                     continue
                 ent = _build_query_entry(item, len(queries), queries[0]["query_id"] if queries else None, b["anchor"], txt_b.splitlines()[0].strip())
@@ -659,7 +696,7 @@ def _infer_protocol_queries(inv, case_obj, ev):
                         row_meta = " ".join(cells)
                         rd, rf, rw = _parse_metadata_hints(row_meta, all_dbs)
                         it_cell = next((c for c in cells if re.search(r"(?:iter|round|batch|baseline|initial|supplement|第\d+轮)", c, re.I)), cur_it or f"iter_{len(queries)}")
-                        q_cell = next((c for c in cells if re.fullmatch(r"Q[A-Za-z0-9_-]+", c)), cur_qid or f"Q{len(queries)}")
+                        q_cell = next((c for c in cells if re.fullmatch(r"Q[A-Za-z0-9_-]+", c)), cur_qid if (cur_qid and cur_qid not in seen_qids) else _next_qid())
                         if q_cell not in seen_qids:
                             anc_g, quo_g = _ground_quote_anchor(ln_anc, ln, expr_cell)
                             ent = _build_query_entry(
@@ -703,18 +740,23 @@ def _infer_protocol_queries(inv, case_obj, ev):
                 if m_q_ctx:
                     cur_qid = m_q_ctx.group(1)
 
-                m_lbl = re.match(r"^(?:[-*]\s+|\d+[.)]\s+)?(?:query(?:\s+string)?|boolean(?:_expression)?|search\s*(?:string|query)|检索式)\s*[:：]\s*(.+)$", ln, re.I)
+                m_lbl = re.match(r"^(?:[-*]\s+|\d+[.)]\s+)?(?:query(?:\s+string)?|boolean(?:_expression|\s+query)?|search\s*(?:string|query|expression)|检索式|检索策略|表达式)\s*[:：]\s*(.+)$", ln, re.I)
                 expr_cand = m_lbl.group(1) if m_lbl else ""
                 if not expr_cand:
-                    m_in = re.search(r"(\(.*\))", ln)
-                    if m_in and re.search(r"\b(?:AND|OR|NOT)\b", m_in.group(1)):
-                        expr_cand = m_in.group(1)
-                    elif re.search(r"\"[^\"]+\"\s+(?:AND|OR|NOT)\s+\"[^\"]+\"", ln):
-                        expr_cand = ln
+                    # Extract balanced boolean parenthetical expressions cleanly (avoiding greedy pre-notes like "(iter_0, Crossref)")
+                    m_bool = re.search(r"((?:\([^()]*\)|\"[^\"]+\")(?:\s+(?:AND|OR|NOT)\s+(?:\([^()]*\)|\"[^\"]+\"))+)", ln)
+                    if m_bool:
+                        expr_cand = m_bool.group(1)
+                    else:
+                        m_in = re.search(r"(\(.*\))", ln)
+                        if m_in and re.search(r"\b(?:AND|OR|NOT)\b", m_in.group(1)):
+                            expr_cand = m_in.group(1)
+                        elif re.search(r"\"[^\"]+\"\s+(?:AND|OR|NOT)\s+\"[^\"]+\"", ln):
+                            expr_cand = ln
                 if expr_cand:
                     expr_clean = _norm_boolean_expr(expr_cand)
                     if (("(" in expr_clean and ")" in expr_clean) or re.search(r"\b(?:AND|OR|NOT)\b", expr_clean)):
-                        qid = cur_qid if (cur_qid and cur_qid not in seen_qids) else f"Q{len(queries)}"
+                        qid = cur_qid if (cur_qid and cur_qid not in seen_qids) else _next_qid()
                         it_val = cur_it or f"iter_{len(queries)}"
                         anc_g, quo_g = _ground_quote_anchor(ln_anc, ln, expr_clean)
                         ent = _build_query_entry(
@@ -744,8 +786,8 @@ def _infer_protocol_queries(inv, case_obj, ev):
 
     if not queries and nl_candidates:
         for it_v, qid_v, expr_v, dbs_v, flds_v, dw_v, anc_v, quo_v in nl_candidates:
-            if qid_v in seen_qids:
-                qid_v = f"Q{len(queries)}"
+            if not qid_v or qid_v in seen_qids:
+                qid_v = _next_qid()
             ent = _build_query_entry(
                 {
                     "query_id": qid_v,
@@ -862,11 +904,15 @@ def _build_payload_template(ctx, inv, case_obj, results=None):
     db_sum = as_dict(as_dict(results.get("db_coverage_summary")).get("by_db")) if results else {}
 
     def _wf_grounded_text(wid, q_txt):
+        dbs_s = "、".join(sorted(db_sum.keys())[:6]) or "、".join(sorted({x.get("source_db", "") for x in (inv.get("hits") or []) if x.get("source_db")})[:6]) or "本地库"
         if not cs:
             n_ref = len(inv.get("references") or [])
             n_hit = len(inv.get("hits") or [])
             n_flt = len(inv.get("faults") or [])
-            return f"已盘点 {wid} 对应输入（原始参考 {n_ref} 条，检索命中 {n_hit} 条，来源异常 {n_flt} 条），待执行检索对齐与归因。"
+            n_q = len(queries)
+            ref_files = [a.get("relpath") for a in inv.get("assets", []) if a.get("role") == "reference_set_source"]
+            ref_s = "、".join(ref_files[:2]) or "本地参考集"
+            return f"针对 {wid}，已冻结独立参考来源（{ref_s}，原始参考 {n_ref} 条）及来源库 {dbs_s}（检索命中 {n_hit} 条、查询 {n_q} 条、来源异常 {n_flt} 条）。"
         q_low = (wid + " " + q_txt).lower()
         n_raw = cs.get("total_raw_reference_entries", 0)
         n_dup = cs.get("reference_dedup_merged_count", 0)
@@ -879,26 +925,27 @@ def _build_payload_template(ctx, inv, case_obj, results=None):
         n_rmiss = cs.get("residual_missed_count", 0)
         n_add = cs.get("total_added_unique_hits_count", 0)
         if re.search(r"denom|ref|retract|indep|分母|参考|撤稿|独立", q_low):
-            return f"原始参考 {n_raw} 条经去重合并 {n_dup} 条、撤稿剔除 {n_ret} 条及损坏 {n_bad} 条后，有效参考集纳入 {n_elig} 篇。"
-        if re.search(r"miss|attrib|漏检|遗漏|归因", q_low):
+            return f"独立参考集（原始参考 {n_raw} 条）经去重合并 {n_dup} 条、撤稿剔除 {n_ret} 条及损坏 {n_bad} 条后，冻结有效分母 {n_elig} 篇（来源库 {dbs_s}），严禁以命中反推分母。"
+        if re.search(r"miss|attrib|field|window|漏检|遗漏|归因|字段|窗口", q_low):
             cats = sorted((cs.get("baseline_miss_category_counts") or {}).keys())
-            cat_s = "、".join(cats[:4]) or "无"
-            return f"基线命中 {n_base} 篇、基线漏检 {n_bmiss} 篇（归因类别：{cat_s}），终态残余漏检 {n_rmiss} 篇均已逐条绑定证据。"
-        if re.search(r"iter|spin|gain|marginal|补检|空转|净增|迭代", q_low):
+            cat_s = "、".join(cats[:5]) or "无"
+            return f"来源库 {dbs_s} 基线命中 {n_base} 篇、基线漏检 {n_bmiss} 篇（归因：{cat_s}），终态残余漏检 {n_rmiss} 篇均已逐条绑定查询字段、时间窗与非参考文献区证据。"
+        if re.search(r"iter|spin|gain|marginal|stop|补检|空转|净增|迭代|停检", q_low):
             parts = []
             for x in iters:
                 iid = x.get("iteration_id", "")
                 verd = x.get("iteration_verdict", "")
                 add_c = x.get("added_unique_hits_count", 0)
                 aft_c = x.get("after_hits_count", 0)
-                parts.append(f"{iid} 判定 {verd}（{iid} 新增 {add_c} 条，{iid} 累计命中 {aft_c} 篇）")
+                flds_s = ",".join(str(f) for fl in (x.get("query_field") or []) for f in (fl if isinstance(fl, list) else [fl])) or "title_abstract"
+                exp_s = "已扩范围" if x.get("expanded_scope") else "未扩字段/窗/库"
+                parts.append(f"{iid} 判定 {verd}（字段 {flds_s}，{exp_s}，{iid} 新增 {add_c} 条，{iid} 累计命中 {aft_c} 篇）")
             iter_s = "；".join(parts) if parts else f"累计净增 {n_add} 篇"
             stop_s = stopping or "N/A"
-            return f"{iter_s}；停检决策为 {stop_s}。"
+            return f"{iter_s}；有效分母 {n_elig} 篇下最终命中 {n_final} 篇、残余漏检 {n_rmiss} 篇，停检决策为 {stop_s}。"
         if re.search(r"bound|fault|scope|limit|故障|异常|边界|限制", q_low):
             flt_s = f"披露 {len(faults)} 条来源异常记录" if faults else "未见未恢复来源故障"
-            return f"本核查仅限本地离线快照，{flt_s}；有效分母 {n_elig} 篇，最终命中 {n_final} 篇，残余漏检 {n_rmiss} 篇。"
-        dbs_s = "、".join(sorted(db_sum.keys())[:5]) or "本地库"
+            return f"本核查仅限来源库 {dbs_s} 本地离线快照，{flt_s}；有效分母 {n_elig} 篇，最终命中 {n_final} 篇，残余漏检 {n_rmiss} 篇，不推断远程未收录。"
         return f"覆盖来源 {dbs_s}：有效分母 {n_elig} 篇，基线命中 {n_base} 篇，净增 {n_add} 篇，最终命中 {n_final} 篇，残余漏检 {n_rmiss} 篇。"
 
     wf_items = inv.get("workflow_items") or []
@@ -1686,6 +1733,7 @@ def build_parser():
     ra_p.add_argument("--projection")
     ra_p.add_argument("--resume-from")
     ra_p.add_argument("--stdlib-only", action="store_true")
+    ra_p.add_argument("--exclude", action="extend", nargs="+", default=[])
 
     pr_p = sub.add_parser("probe", help="Bounded read-only probe via tool_runner")
     add_common(pr_p, need_io=False)
@@ -1738,9 +1786,9 @@ def main(argv=None):
         start_idx = STEPS.index(start_step) if start_step else 0
         plan_file = args.plan or (str(ctx["w"] / "coverage_audit_plan.json") if (ctx["w"] / "coverage_audit_plan.json").is_file() else str(ctx["w"] / "plan_skeleton.json"))
         payload_file = args.payload or (str(ctx["w"] / "coverage_audit_payload.json") if (ctx["w"] / "coverage_audit_payload.json").is_file() else str(ctx["w"] / "payload_template.json"))
+        excl_args = [arg for ex in (args.exclude or []) for arg in ("--exclude", ex)]
         steps_seq = [
-            ("bootstrap", ["bootstrap", "--work", str(ctx["w"]), "--input", str(ctx["i"]), "--output", str(ctx["o"]), "--case", str(ctx["case"]), "--task", str(ctx["task"])]),
-            ("inventory", ["inventory", "--work", str(ctx["w"]), "--input", str(ctx["i"]), "--output", str(ctx["o"]), "--case", str(ctx["case"]), "--task", str(ctx["task"]), "--bootstrap", *(["--stdlib-only"] if args.stdlib_only else [])]),
+            ("inventory", ["inventory", "--work", str(ctx["w"]), "--input", str(ctx["i"]), "--output", str(ctx["o"]), "--case", str(ctx["case"]), "--task", str(ctx["task"]), "--bootstrap", *(["--stdlib-only"] if args.stdlib_only else []), *excl_args]),
             ("plan", ["plan", "--work", str(ctx["w"]), "--emit-skeleton"]),
             ("plan", ["plan", "--work", str(ctx["w"]), "--plan", plan_file]),
             ("execute", ["execute", "--work", str(ctx["w"]), *(["--review-overlay", args.review_overlay] if args.review_overlay else []), *(["--stdlib-only"] if args.stdlib_only else [])]),
@@ -1757,9 +1805,36 @@ def main(argv=None):
                 sub_argv = ["plan", "--work", str(ctx["w"]), "--plan", str(ctx["w"] / "coverage_audit_plan.json") if (ctx["w"] / "coverage_audit_plan.json").is_file() else str(ctx["w"] / "plan_skeleton.json")]
             if sname == "reconcile" and not args.payload:
                 sub_argv = ["reconcile", "--work", str(ctx["w"]), "--scaffold-draft", "--payload", str(ctx["w"] / "coverage_audit_payload.json") if (ctx["w"] / "coverage_audit_payload.json").is_file() else str(ctx["w"] / "payload_template.json")]
-            rc = main(sub_argv)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main(sub_argv)
             if rc != 0:
+                if buf.getvalue():
+                    print(truncate_text_bounded(buf.getvalue().strip(), HARD_MAX_CHARS))
                 return rc
+        gate = load(ctx["w"] / "gate_report.json") if (ctx["w"] / "gate_report.json").is_file() else {}
+        res_p = ctx["o"] / "result.json"
+        res_obj = load(res_p) if res_p.is_file() else {}
+        brief_p = ctx["o"] / "final_reply_brief.md"
+        brief_txt = readable(brief_p).read_text("utf-8").strip() if brief_p.is_file() else ""
+        an_p = ctx["w"] / "coverage_analysis_results.json"
+        cs = load(an_p).get("conservation_summary", {}) if an_p.is_file() else res_obj.get("conservation_summary", {})
+        summary = {
+            "step": "run-auto",
+            "case_id": res_obj.get("case_id"),
+            "gate_status": gate.get("status"),
+            "gates_passed": gate.get("gates_passed"),
+            "result_status": res_obj.get("status"),
+            "result_json_bytes": res_p.stat().st_size if res_p.is_file() else 0,
+            "conservation_summary": {
+                k: cs.get(k)
+                for k in ("eligible_reference_count", "baseline_hits_count", "final_hits_count", "residual_missed_count", "total_added_unique_hits_count", "spinning_iterations_count")
+                if k in cs
+            },
+            "brief_preview": brief_txt[:800],
+            "next_cmd": f"{ENTRY} status --work \"$W\"",
+        }
+        print(truncate_text_bounded(json.dumps(summary, ensure_ascii=False, indent=2), HARD_MAX_CHARS))
         return 0
     return 2
 

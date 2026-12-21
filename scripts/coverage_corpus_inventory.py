@@ -1111,8 +1111,16 @@ def parse_html_doc(text):
 
 PDF_REF = REF
 REF = r"reference_set|gold_refs?|known_relevant|known_works?|benchmark_refs?|expert_list|review_refs?|known_set|gold_standard|seed_refs?|seed_papers?|seed_records?|curated_refs?|included_studies|参考集|已知集"
+REF_NAME_HINT = re.compile(
+    r"included|curated|known|benchmark|guideline|seed|consensus|gold|eligible|review_list|纳入|已知|清单|参考",
+    re.I,
+)
+SEARCH_NAME_HINT = re.compile(
+    r"scopus|pubmed|medline|crossref|openalex|europepmc|epmc|wos|web_of_science|embase|cochrane|hits?|results?|search|batch|iter_?\d+",
+    re.I,
+)
 REF_DOC_HEADING = re.compile(
-    r"(?:included\s+studies|known\s+relevant|known\s+works|benchmark\s+references?|gold\s+standard|curated\s+(?:studies|works|references)|eligible\s+studies|reference\s+set|纳入研究|已知相关文献|参考清单|参考集)",
+    r"(?:included\s+(?:studies|articles|papers)|selected\s+studies|known\s+(?:relevant|works|literature|studies)|benchmark\s+(?:references?|studies)|gold\s+standard|curated\s+(?:studies|works|references)|eligible\s+(?:studies|articles)|consensus\s+(?:studies|references)|key\s+studies|landmark\s+studies|reference\s+(?:set|list)|纳入研究|纳入文献|入选文献|已知相关文献|已知文献|参考清单|参考集|综述文献|指南文献|专家清单)",
     re.I,
 )
 _DOI_LABELED_RX = re.compile(r"(?:doi\s*[:：]\s*|https?://(?:dx\.)?doi\.org/)(10\.\d{4,9}/[^\s<>\"\x27\]);,]+)", re.I)
@@ -1120,6 +1128,7 @@ _DOI_BODY_RX = re.compile(r"10\.\d{4,9}/[^\s<>\"\x27\]);,]+", re.I)
 _PMID_BODY_RX = re.compile(r"\bPMID\s*[:：]?\s*([1-9]\d{4,})\b", re.I)
 _PMCID_BODY_RX = re.compile(r"\b(PMC\d{4,})\b", re.I)
 _ARXIV_BODY_RX = re.compile(r"\barXiv\s*[:：]?\s*((?:\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(?:v\d+)?)\b", re.I)
+_OPENALEX_BODY_RX = re.compile(r"(?:https?://openalex\.org/|\bOpenAlex\s*[:：]?\s*)(W\d{5,})\b", re.I)
 
 
 def _extract_body_metadata(lines_in_body, meta):
@@ -1148,52 +1157,90 @@ def _extract_body_metadata(lines_in_body, meta):
         ax = _ARXIV_BODY_RX.search(body_text)
         if ax:
             meta["arxiv_id"] = ax.group(1)
+    if not meta.get("openalex_id"):
+        oa = _OPENALEX_BODY_RX.search(body_text)
+        if oa:
+            meta["openalex_id"] = oa.group(1).upper()
     if not meta.get("title"):
         for ln in lines_in_body[:12]:
             s = ln.strip().lstrip("#").strip()
-            if len(s) >= 8 and not re.match(r"^(?:abstract|introduction|methods|title|doi|https?://|pmid|arxiv)\b", s, re.I):
+            if len(s) >= 8 and not re.match(r"^(?:abstract|introduction|methods|title|doi|https?://|pmid|arxiv|openalex)\b", s, re.I):
                 meta["title"] = s[:240]
                 break
     return meta
 
 
-def _parse_doc_reference_entries(rows):
-    entries = []
-    in_ref_section = False
-    for b in rows:
-        if b.get("in_references") or b.get("same_page") or b.get("cross_page"):
-            continue
-        sec = str(b.get("section") or "")
-        txt_b = str(b.get("text") or "").strip()
-        if not txt_b:
-            continue
-        if REF_DOC_HEADING.search(sec):
-            in_ref_section = True
-        elif txt_b.startswith("#"):
-            in_ref_section = bool(REF_DOC_HEADING.search(txt_b))
-            continue
-        if not in_ref_section or "|" in txt_b:
-            continue
-        for ln in txt_b.splitlines():
-            s = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", ln.strip()).strip()
-            if len(s) < 12:
+def _parse_doc_reference_entries(rows, allow_references_section=False):
+    def _scan_rows(use_ref_sec_only):
+        entries = []
+        in_ref_section = not use_ref_sec_only
+        raw_lines = []
+        for b in rows:
+            if b.get("same_page") or b.get("cross_page"):
+                continue
+            if use_ref_sec_only and b.get("in_references"):
+                continue
+            sec = str(b.get("section") or "")
+            txt_b = str(b.get("text") or "").strip()
+            if not txt_b or "|" in txt_b:
+                continue
+            if use_ref_sec_only:
+                if REF_DOC_HEADING.search(sec):
+                    in_ref_section = True
+                elif txt_b.startswith("#"):
+                    in_ref_section = bool(REF_DOC_HEADING.search(txt_b))
+                    continue
+                if not in_ref_section:
+                    continue
+            else:
+                if not (b.get("in_references") or REF_DOC_HEADING.search(sec) or REF_DOC_HEADING.search(txt_b)):
+                    continue
+                if txt_b.startswith("#") or re.fullmatch(r"[\d. ]*(?:references|bibliography|works cited|参考文献)[:：]?", txt_b.strip("# "), re.I):
+                    continue
+            for ln in txt_b.splitlines():
+                s = ln.strip()
+                if s:
+                    raw_lines.append(s)
+
+        merged = []
+        for s in raw_lines:
+            if merged and re.match(r"^(?:doi\s*[:：]|https?://|pmid\s*[:：]|pmcid\s*[:：]|arxiv\s*[:：]|openalex\s*[:：])", s, re.I):
+                merged[-1] = merged[-1] + " " + s
+            else:
+                merged.append(s)
+
+        for raw_s in merged:
+            s = re.sub(r"^(?:[-*]\s+|\[\d+\]\s+|\d+[.)]\s+)", "", raw_s).strip()
+            if len(s) < 10:
                 continue
             doi_m = _DOI_LABELED_RX.search(s) or _DOI_BODY_RX.search(s)
             pmid_m = _PMID_BODY_RX.search(s)
+            pmc_m = _PMCID_BODY_RX.search(s)
             arx_m = _ARXIV_BODY_RX.search(s)
+            oa_m = _OPENALEX_BODY_RX.search(s)
             yr_m = re.search(r"\b((?:19|20)\d{2})\b", s)
-            if doi_m or pmid_m or arx_m:
-                rec = {"title": re.sub(r"(?:doi|https?://\S+|pmid|arxiv).*$", "", s, flags=re.I).strip(" .;-:|") or s[:140]}
+            if doi_m or pmid_m or pmc_m or arx_m or oa_m:
+                title_clean = re.sub(r"(?:doi|https?://\S+|pmid|pmcid|arxiv|openalex).*$", "", s, flags=re.I).strip(" .;-:|")
+                rec = {"title": title_clean or s[:140]}
                 if doi_m:
                     rec["doi"] = (doi_m.group(1) if doi_m.lastindex else doi_m.group(0)).rstrip(".,;")
                 if pmid_m:
                     rec["pmid"] = pmid_m.group(1)
+                if pmc_m:
+                    rec["pmcid"] = pmc_m.group(1).upper()
                 if arx_m:
                     rec["arxiv_id"] = arx_m.group(1)
+                if oa_m:
+                    rec["openalex_id"] = oa_m.group(1).upper()
                 if yr_m:
                     rec["year"] = int(yr_m.group(1))
                 entries.append(rec)
-    return entries
+        return entries
+
+    out = _scan_rows(use_ref_sec_only=True)
+    if not out and allow_references_section:
+        out = _scan_rows(use_ref_sec_only=False)
+    return out
 REFROLE = "reference_set_source"
 HIT = "search_result_batch"
 DOC = "retained_reference_graph_or_doc"
@@ -1293,20 +1340,46 @@ def workflows(case):
 def build(a):
     i, w, o = a.input, a.work, a.output
     separate(i, w, o)
-    c = a.case or i / "case.json"
-    task = a.task or i / "task.md"
-    require(c.is_relative_to(i) and task.is_relative_to(i), "controls outside input")
+    scope_info = resolve_input_scope(i, a.case, a.task)
+    c = scope_info["case_path"]
+    task = scope_info["task_path"]
+    require(
+        (c.is_relative_to(i) or c.parent == i.parent)
+        and (task.is_relative_to(i) or task.parent == i.parent),
+        "controls outside input",
+    )
     case = json.loads(decode(readable(c).read_bytes())[0])
     require("case_id" in case, "missing case_id")
     mkdir(w)
     mkdir(o)
-    manifest = scan(i, a.exclude)
+    keep_controls = []
+    ext_controls = {}
+    if c.is_relative_to(i):
+        case_rel = c.relative_to(i).as_posix()
+        keep_controls.append(case_rel)
+    else:
+        case_rel = "_controls/" + c.name
+        ext_controls[case_rel] = "../" + c.name
+    if task.is_relative_to(i):
+        keep_controls.append(task.relative_to(i).as_posix())
+    elif task.is_file():
+        ext_controls["_controls/" + task.name] = "../" + task.name
+    scan_scope = {
+        "materials_rel": scope_info["materials_rel"],
+        "declared_rels": scope_info["declared_rels"],
+        "keep_controls": keep_controls,
+        "ext_controls": ext_controls,
+        "isolate_controls": True,
+    }
+    manifest = scan(i, a.exclude, scope=scan_scope)
     inv = dict(
         input=str(i),
         work=str(w),
         output=str(o),
         case_id=case["case_id"],
-        case_path=c.relative_to(i).as_posix(),
+        case_path=case_rel,
+        materials_rel=scope_info["materials_rel"],
+        scan_scope=scan_scope,
         exclude=a.exclude,
         assets=[],
         references=[],
@@ -1316,7 +1389,7 @@ def build(a):
         graph=[],
         tables=[],
         workflow_items=workflows(case),
-        issues=[],
+        issues=list(scope_info["warnings"]),
         advisory_issues=[],
     )
     write(
@@ -1354,17 +1427,42 @@ def build(a):
                     or v.get("role")
                     or {"reference_set_files": REFROLE, "search_result_files": HIT}.get(key),
                 )
+    task_txt_hint = ""
+    if task.is_file():
+        try:
+            task_txt_hint = decode(readable(task).read_bytes())[0]
+        except Exception:
+            task_txt_hint = ""
+    hinted_ref_names = set()
+    for ln_h in (task_txt_hint + "\n" + txt(case.get("research_question"))).splitlines():
+        if re.search(r"known|reference|included|benchmark|curated|review|guideline|seed|gold|已知|参考|纳入|综述|指南|清单", ln_h, re.I):
+            for fn_m in re.findall(r"([A-Za-z0-9_.-]+\.(?:pdf|md|txt|csv|tsv|json|bib|ris|docx|html|xlsx))", ln_h, re.I):
+                hinted_ref_names.add(fn_m.lower())
+
+    mat_rel_prefix = (scope_info["materials_rel"] + "/") if scope_info["materials_rel"] != "." else ""
     for n, (rel, m) in enumerate(manifest.items(), 1):
-        p = i / rel
+        p = (i / ext_controls[rel]).resolve() if rel in ext_controls else (i / rel)
         ext = p.suffix.lower()
         name = p.stem.lower()
+        rel_low = rel.lower()
         aid = f"S{n:03}"
-        spec = declared.get(rel, {})
+        spec = (
+            declared.get(rel)
+            or (declared.get(rel[len(mat_rel_prefix):]) if mat_rel_prefix and rel.startswith(mat_rel_prefix) else None)
+            or declared.get(p.name)
+            or {}
+        )
+        is_hinted_ref = (p.name.lower() in hinted_ref_names) or (bool(REF_NAME_HINT.search(name)) and not SEARCH_NAME_HINT.search(rel_low))
+        in_search_dir = bool(re.search(r"(?:^|/)(?:iter_?\d+|round_?\d+|batch_?\d+|search[_-]?results?|hits?)(?:/|$)", rel_low))
+        is_proto_doc = bool(re.search(r"protocol|strategy|plan|readme|notes|guide|summary|report|task", name, re.I))
+        is_search_doc = (in_search_dir or (bool(SEARCH_NAME_HINT.search(name)) and (ext == ".pdf" or bool(re.search(r"hits?|results?|export|response|records", name, re.I))))) and not is_hinted_ref and not is_proto_doc and "graph" not in name and "policy" not in name
         role = (
             "control_meta"
             if p in (c, task)
             else REFROLE
             if re.search(REF, name)
+            else HIT
+            if ext in DOCS and is_search_doc
             else DOC
             if ext in DOCS
             else STATE
@@ -1372,6 +1470,8 @@ def build(a):
             or ("fault" in name and ext not in (".csv", ".tsv", ".xlsx"))
             else DOC
             if "graph" in name
+            else REFROLE
+            if is_hinted_ref and ext not in DOCS
             else HIT
         )
         if spec.get("role") and role != "control_meta":
@@ -1401,10 +1501,33 @@ def build(a):
         require(sha(snap) == m["sha256"], "input changed")
         if p.name in (".DS_Store", "Thumbs.db"):
             continue
-        it = iteration(name)
+        it = iteration(rel_low)
+        if not it.startswith("iter_"):
+            if re.search(r"\b(?:baseline|initial|primary)\b|初检|基线", rel_low, re.I):
+                it = "iter_0"
+            elif re.search(r"\b(?:supplement(?:ary)?|rescue|update|follow[-_]?up)\b|补检", rel_low, re.I):
+                it = "iter_1"
+        db_alias = next(
+            (
+                canon
+                for pat, canon in (
+                    (r"\bwos\b|web[_\s-]*of[_\s-]*science", "wos"),
+                    (r"pubmed|medline", "pubmed"),
+                    (r"europe\s*pmc|epmc", "europepmc"),
+                    (r"crossref", "crossref"),
+                    (r"openalex", "openalex"),
+                    (r"scopus", "scopus_bib" if ext == ".bib" else "scopus"),
+                    (r"embase", "embase"),
+                    (r"cochrane", "cochrane"),
+                )
+                if re.search(pat, rel_low, re.I)
+            ),
+            None,
+        )
         db = next(
-            (x for x in RULES["source_priority_order"] if x in name),
-            {
+            (x for x in RULES["source_priority_order"] if x in rel_low),
+            db_alias
+            or {
                 ".bib": "scopus_bib",
                 ".ris": "ris",
                 ".html": "publisher_html",
@@ -1487,9 +1610,17 @@ def build(a):
             if not (cols & bib_cols):
                 return
             if not spec.get("role") and kind != REFROLE:
-                ref_cols = {"canonical_ref_id", "ref_id", "seed_id", "known_relevant", "inclusion_reason", "is_seed", "benchmark_status"}
+                ref_cols = {
+                    "canonical_ref_id", "ref_id", "seed_id", "known_relevant",
+                    "inclusion_reason", "is_seed", "benchmark_status", "included_study_id",
+                    "study_id", "benchmark_id", "gold_id", "curated_id", "included",
+                    "known_work", "review_inclusion", "guideline_ref",
+                }
                 search_cols = {"query_id", "iteration_id", "search_raw_id", "hit_rank", "boolean_expression"}
                 if kind == HIT and (cols & ref_cols) and not (cols & search_cols):
+                    kind = REFROLE
+                    asset.update(role=REFROLE, source_role=REFROLE)
+                elif kind == HIT and (is_hinted_ref or REF_NAME_HINT.search(str(label))) and not (cols & search_cols) and not SEARCH_NAME_HINT.search(rel_low):
                     kind = REFROLE
                     asset.update(role=REFROLE, source_role=REFROLE)
                 elif kind == HIT and ({"source_role", "role"} & cols):
@@ -1693,18 +1824,25 @@ def build(a):
                 )
                 if pdf["status"] != "ok":
                     problem(pdf["status"])
-                lines_in_body = [
-                    b["text"] for b in line_chunks(aid, pages, ext) if not b["in_references"]
-                ]
+                pdf_chunks = list(line_chunks(aid, pages, ext))
+                lines_in_body = [b["text"] for b in pdf_chunks if not b["in_references"]]
+                all_pdf_lines = [b["text"] for b in pdf_chunks]
                 body_joined = "\n".join(lines_in_body)
-                if not spec.get("role") and role == DOC and REF_DOC_HEADING.search(body_joined):
-                    if len(_DOI_BODY_RX.findall(body_joined)) >= 2 or len(_PMID_BODY_RX.findall(body_joined)) >= 2:
+                all_joined = "\n".join(all_pdf_lines)
+                id_count_all = (
+                    len(_DOI_BODY_RX.findall(all_joined))
+                    + len(_PMID_BODY_RX.findall(all_joined))
+                    + len(_ARXIV_BODY_RX.findall(all_joined))
+                    + len(_OPENALEX_BODY_RX.findall(all_joined))
+                )
+                if not spec.get("role") and role == DOC:
+                    if (REF_DOC_HEADING.search(all_joined) or is_hinted_ref) and id_count_all >= 2:
                         role = REFROLE
                         asset.update(role=REFROLE, source_role=REFROLE)
                 if role in (HIT, REFROLE):
                     meta = {k.lower().lstrip("/"): v for k, v in pdf["metadata"].items() if v}
-                    _extract_body_metadata(lines_in_body, meta)
-                    doc_entries = _parse_doc_reference_entries(list(line_chunks(aid, pages, ext))) if role == REFROLE else []
+                    _extract_body_metadata(all_pdf_lines if role == REFROLE else lines_in_body, meta)
+                    doc_entries = _parse_doc_reference_entries(pdf_chunks, allow_references_section=(role == REFROLE)) if role == REFROLE else []
                     if doc_entries:
                         for ent in doc_entries:
                             emit(ent, role, base)
@@ -1867,28 +2005,34 @@ def build(a):
                     ]
                 tbl_list = list(md_tables(rows))
                 if not spec.get("role") and role == DOC and ext in (".md", ".txt", ".html", ".htm", ".docx"):
-                    body_txt = body if ext in DOCS else ""
-                    if body_txt and REF_DOC_HEADING.search(body_txt):
+                    all_doc_txt = "\n".join(b["text"] for b in rows if not b.get("same_page"))
+                    if all_doc_txt and (REF_DOC_HEADING.search(all_doc_txt) or is_hinted_ref):
                         has_bib_tbl = any(
-                            data and set(str(k).lower() for k in data[0]) & {"title", "doi", "pmid", "arxiv_id"}
+                            data and set(str(k).lower() for k in data[0]) & {"title", "doi", "pmid", "arxiv_id", "openalex_id"}
                             and not (set(str(k).lower() for k in data[0]) & {"query_id", "boolean_expression"})
                             for data in tbl_list
                         )
-                        if has_bib_tbl or len(_DOI_BODY_RX.findall(body_txt)) >= 2 or len(_PMID_BODY_RX.findall(body_txt)) >= 2:
+                        id_cnt = (
+                            len(_DOI_BODY_RX.findall(all_doc_txt))
+                            + len(_PMID_BODY_RX.findall(all_doc_txt))
+                            + len(_ARXIV_BODY_RX.findall(all_doc_txt))
+                            + len(_OPENALEX_BODY_RX.findall(all_doc_txt))
+                        )
+                        if has_bib_tbl or id_cnt >= 2:
                             role = REFROLE
                             asset.update(role=REFROLE, source_role=REFROLE)
                 for data in tbl_list:
                     table("markdown", data, role, base)
                 if role in (HIT, REFROLE) and ext in (".md", ".txt", ".docx") and not tbl_list:
-                    doc_entries = _parse_doc_reference_entries(rows) if role == REFROLE else []
+                    doc_entries = _parse_doc_reference_entries(rows, allow_references_section=(role == REFROLE)) if role == REFROLE else []
                     if doc_entries:
                         for ent in doc_entries:
                             emit(ent, role, base)
                     elif not any(x["asset_id"] == aid for x in inv["references"] + inv["hits"]):
-                        body_lines = [b["text"] for b in rows if not b["in_references"] and not b.get("same_page")]
+                        body_lines = [b["text"] for b in rows if (role == REFROLE or not b["in_references"]) and not b.get("same_page")]
                         if body_lines:
                             meta = _extract_body_metadata(body_lines, {})
-                            if meta.get("title") or meta.get("doi") or meta.get("pmid") or meta.get("arxiv_id"):
+                            if meta.get("title") or meta.get("doi") or meta.get("pmid") or meta.get("arxiv_id") or meta.get("openalex_id"):
                                 emit(meta, role, base)
             blocks.extend(rows)
             blocks.extend(cross_page_chunks(rows))

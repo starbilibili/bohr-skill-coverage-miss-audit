@@ -49,7 +49,8 @@ def main():
     inv = inventory(w)
     o = Path(inv["output"])
     require(not a.output or a.output == o, "wrong output")
-    casepath = Path(inv["input"]) / inv["case_path"]
+    ext_map = (inv.get("scan_scope") or {}).get("ext_controls") or {}
+    casepath = (Path(inv["input"]) / ext_map[inv["case_path"]]).resolve() if inv["case_path"] in ext_map else Path(inv["input"]) / inv["case_path"]
     require(not a.case or a.case.resolve() == casepath, "wrong case")
     schema, _ = contract(json.loads(decode(readable(casepath).read_bytes())[0]))
     candidate = load(w / "candidate.json")

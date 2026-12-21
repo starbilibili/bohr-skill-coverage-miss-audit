@@ -713,7 +713,7 @@ def rollback(w, inv):
     manifest = load(w / "snapshot_manifest.json")
     i = Path(inv["input"])
     require(
-        digest(manifest) == inv["manifest_sha256"] and manifest == scan(i, inv["exclude"]),
+        digest(manifest) == inv["manifest_sha256"] and manifest == scan(i, inv["exclude"], scope=inv.get("scan_scope")),
         "input drift",
     )
     count = 0
